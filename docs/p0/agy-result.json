@@ -1,0 +1,73 @@
+{
+  "chain": "agy",
+  "task_id": "agy-p0",
+  "provider": "workbuddy",
+  "model": "deepseek-v4.1-flash",
+  "write_resume": {
+    "write": {
+      "ok": true,
+      "nonce": "P0WRITE-e61adb76",
+      "new_files": [
+        "write-target.txt"
+      ],
+      "session_id": "01a2923e-bbef-7498-9118-60fd44238934",
+      "session_file": "/tmp/adp0/agy-sessions/2026-12-20T06-58-34-608Z_01a2923e-bbef-7498-9118-60fd44238934.jsonl",
+      "provider": "workbuddy",
+      "model": "deepseek-v4.1-flash",
+      "final_text": "DONE:P0WRITE-e61adb76",
+      "error": null,
+      "settled_aborted": false
+    },
+    "resume": {
+      "ok": true,
+      "session_id": "01a2923e-bbef-7498-9118-60fd44238934",
+      "provider": "workbuddy",
+      "model": "deepseek-v4.1-flash",
+      "final_text": "P0WRITE-e61adb76",
+      "error": null,
+      "settled_aborted": false
+    }
+  },
+  "question": {
+    "ok": true,
+    "requests": [
+      {
+        "id": "216e7ceb-5966-4e2b-af96-f2475fba83c5",
+        "method": "select",
+        "title": "[演练选择] 请选择 agy-p0 的演练选项？",
+        "message": null,
+        "options": [
+          "1. Alpha — 选择 Alpha",
+          "2. Beta — 选择 Beta",
+          "3. Type something."
+        ]
+      }
+    ],
+    "responses": [
+      {
+        "id": "216e7ceb-5966-4e2b-af96-f2475fba83c5",
+        "sent": {
+          "type": "extension_ui_response",
+          "id": "216e7ceb-5966-4e2b-af96-f2475fba83c5",
+          "value": "Beta"
+        }
+      }
+    ],
+    "session_id": "01a2923e-e562-7435-8bd9-fd74d83a3273",
+    "provider": "workbuddy",
+    "model": "deepseek-v4.1-flash",
+    "final_text": "QREPLY:agy-p0:Beta",
+    "error": null
+  },
+  "cancel": {
+    "ok": true,
+    "tool_started": true,
+    "tool_name": "bash",
+    "aborted_settled": true,
+    "target_exists_after_wait": false,
+    "tool_execution_starts": 1,
+    "tool_execution_ends": 1,
+    "session_id": "01a2923e-f635-73e9-8b42-620b3dc906f3"
+  },
+  "elapsed_sec": 30.4
+}
