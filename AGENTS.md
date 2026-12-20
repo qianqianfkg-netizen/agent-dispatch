@@ -2,7 +2,7 @@
 
 # AGENTS.md — Agent Dispatch 入口
 
-跨 Agent 派活与验收调度器：A（Codex / AGY）一次派活，本地调度器转交 Pi / DSH 执行与自审，正常完成只回一份简报。规划见 [PLAN.md](PLAN.md)，当前进度见 [PROGRESS.md](PROGRESS.md)。
+跨 Agent 派活与验收调度器：A（Codex / AGY）一次派活，本地调度器转交 Pi 执行与自审，正常完成只回一份简报。规划见 [PLAN.md](PLAN.md)，当前进度见 [PROGRESS.md](PROGRESS.md)。
 
 ## 不可协商红线
 

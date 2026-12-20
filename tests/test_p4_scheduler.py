@@ -557,6 +557,41 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         finally:
             client.close()
 
+    def test_rererework_repo_locked_keeps_pending_manifest_and_rework_rounds(self) -> None:
+        self.seed_hub("both_available")
+        cfg_path = self.config_path
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        (self.project / "src").mkdir(exist_ok=True)
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [{"write_files": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+                             "final_text": "FIXED"}],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 需要返工"}],
+        })
+        sched = P3Scheduler(SchedulerConfig.load(self.state_dir, str(cfg_path)))
+        sched._watch_stop.set()
+        task = {"id": "rework-lock", "project": str(self.project), "allowed_scope": "项目目录内",
+                "status": "running", "current_provider": "workbuddy", "current_model": "deepseek-v4.1-flash",
+                "session_id": "sid-x", "rework_rounds": 0, "rework_history": [], "p3_enabled": True}
+        sched._prepare_task(task, {})
+        self.assertIsNone(sched._ensure_workspace(task))
+        staging = sched._staging[task["id"]]
+        staging["pending_manifest"] = sched._workspace_manifest(staging["workdir"])
+        sched._persist_staging(task, staging)
+        pending_before = dict(staging["pending_manifest"])
+        holder = {"id": "other-task", "project": str(self.project)}
+        self.assertIsNone(sched._acquire_write_lock(holder))
+        sched._start_rework(task, "workbuddy", "deepseek-v4.1-flash", "ISSUE-1",
+                            {"added": [], "modified": ["src/app.py"], "deleted": [], "files": ["src/app.py"]}, {})
+        self.assertEqual(task["status"], "blocked_needs_decision", task)
+        self.assertEqual(task["decision"]["reason"], "repo_locked", task)
+        self.assertEqual(task.get("rework_rounds", 0), 0, "未拿到写入锁时不得递增返工轮次")
+        self.assertEqual(task.get("rework_history"), [], "未拿到写入锁时不得新增返工记录")
+        self.assertEqual(sched._staging[task["id"]]["pending_manifest"], pending_before,
+                         "未拿到写入锁时必须保留原工作副本指纹")
+        sched._release_write_lock(holder)
+
     def test_release_write_lock_refuses_live_executor_pid(self) -> None:
         cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
         sched = Scheduler(cfg)

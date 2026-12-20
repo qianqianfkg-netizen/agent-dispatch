@@ -835,7 +835,9 @@ class P3Scheduler(Scheduler):
                 rpc.close()
                 return {"session_id": session_id, "final_text": "", "error": "审查会话身份无效或复用了已有会话",
                         "actual_provider": None, "actual_model": None, "settled": False, "aborted": False,
-                        "prompt_sent": False, "session_invalid": True}
+                        "prompt_sent": False, "session_invalid": True,
+                        "duration_sec": round(max(0.0, time.time() - started_at), 3),
+                        "usage_samples": []}
             rpc.send({"id": "prompt-review", "type": "prompt", "message": prompt})
             prompt_sent = True
             deadline = time.time() + REVIEW_TIMEOUT_SEC
@@ -862,6 +864,8 @@ class P3Scheduler(Scheduler):
                                 usage = pending_usage
                             if isinstance(usage, dict):
                                 usage_samples.append(usage)
+                            else:
+                                usage_samples.append(None)
                             pending_usage = None
                     elif rtype == "agent_settled":
                         settled = True
@@ -901,18 +905,6 @@ class P3Scheduler(Scheduler):
             return
         review_provider = b1_provider
         review_model = b1_model
-        if task.get("executor") == "dsh":
-            # DSH 的 provider/model 路由不用于 Pi 审查执行器；独立审查固定用配置的 Pi 审查路由
-            review_provider = self.cfg.review_provider
-            review_model = self.cfg.review_model
-            if review_model not in self.cfg.routes or not self.cfg.routes.get(review_model):
-                self._pause(task, "review_interrupted",
-                            f"DSH 任务的独立审查缺少可用 Pi 路由（review_model={review_model!r}）")
-                return
-            if review_provider != review_model and review_provider not in [p for p, _ in self.cfg.routes.get(review_model, [])]:
-                allowed = [p for p, _ in self.cfg.routes.get(review_model, [])]
-                if allowed:
-                    review_provider = allowed[0]
         previous_issues = task.get("current_review_issues")
         before = h.git_snapshot(project)
         b1_session = task.get("session_id")
@@ -930,7 +922,11 @@ class P3Scheduler(Scheduler):
         samples = review.get("usage_samples") or []
         if samples:
             for sample in samples:
-                self._add_role_usage(task, "B2", sample)
+                if sample is None:
+                    # 助手回复缺少 usage：不能按 0 计，整角色标未知
+                    self._mark_role_usage_unknown(task, "B2")
+                else:
+                    self._add_role_usage(task, "B2", sample)
         else:
             self._mark_role_usage_unknown(task, "B2")
         if review.get("skill_invalid"):
@@ -1034,19 +1030,9 @@ class P3Scheduler(Scheduler):
             return
         if not self._resume_workspace(task):
             return
-        self._staging[task["id"]]["pending_manifest"] = None
-        self._persist_staging(task)
-        task["rework_rounds"] = task.get("rework_rounds", 0) + 1
         task["p3_stage"] = "reworking"
         task["status"] = "running"
         task["current_step"] = "reworking"
-        task.setdefault("rework_history", []).append({
-            "round": task["rework_rounds"], "at": _now(), "issues": issues,
-            "changes_before": h.changes_fingerprint(changes), "changes_before_summary": h.changes_summary(changes),
-            "verification_before": {"status": verification.get("status"), "exit_code": verification.get("exit_code")},
-            "session_id": task.get("session_id"), "provider": provider, "model": model, "status": "started",
-        })
-        self._save(task)
         rework_prompt = (
             f"[Agent Dispatch 返工] 任务号: {task['id']}\n"
             f"原始需求: {task.get('user_request')}\n"
@@ -1060,6 +1046,21 @@ class P3Scheduler(Scheduler):
             "但不得越出允许范围、不得执行 git add/commit/push；完成后报告修复内容、验证结果与未验证风险。"
         )
         self._start_pi(task, provider, model, rework_prompt, resume=True)
+        # 只有真正拿到写入锁并启动执行器后，才清理旧指纹并递增返工轮次
+        if task.get("status") != "running" or not self._rpcs.get(task["id"]):
+            return
+        staging = self._staging.get(task["id"])
+        if staging is not None:
+            staging["pending_manifest"] = None
+            self._persist_staging(task)
+        task["rework_rounds"] = task.get("rework_rounds", 0) + 1
+        task.setdefault("rework_history", []).append({
+            "round": task["rework_rounds"], "at": _now(), "issues": issues,
+            "changes_before": h.changes_fingerprint(changes), "changes_before_summary": h.changes_summary(changes),
+            "verification_before": {"status": verification.get("status"), "exit_code": verification.get("exit_code")},
+            "session_id": task.get("session_id"), "provider": provider, "model": model, "status": "started",
+        })
+        self._save(task)
 
     def _pause(self, task: dict[str, Any], reason: str, detail: str, extra: dict[str, Any] | None = None) -> None:
         task["status"] = "blocked_needs_decision"
@@ -1187,15 +1188,20 @@ class P3Scheduler(Scheduler):
             "task_id": task["id"],
             "status": "completed",
             "task_type": task.get("task_type"),
+            "executor": task.get("executor") or "pi",
             "provider": task.get("actual_provider") or task.get("current_provider"),
             "model": task.get("actual_model") or task.get("current_model"),
             "session_id": task.get("session_id"),
             "changes": {k: changes.get(k) or [] for k in ("added", "modified", "deleted")},
             "verification": {"command": verification.get("command"), "exit_code": verification.get("exit_code")},
             "review": {
-                "rounds": len(task.get("review_history") or []),
+                "rounds": sum(1 for r in (task.get("review_history") or []) if isinstance(r, dict) and r.get("round", 0) > 0),
                 "final_verdict": verdict,
                 "rework_rounds": task.get("rework_rounds", 0),
+            },
+            "switch_trail": task.get("switch_trail") or [],
+            "stats": {
+                "durations": dict((task.get("stats") or {}).get("durations") or {}),
             },
             "notes": "风险提示: 独立审查基于当前改动列表与验证证据；业务目标外风险未覆盖。",
         }

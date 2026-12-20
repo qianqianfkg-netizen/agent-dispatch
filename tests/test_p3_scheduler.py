@@ -987,7 +987,12 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(snap["status"], "completed", snap)
             self.assertEqual(len(self.fake_starts()), 1, "无代码改动不应启动 B2 审查")
             self.assertEqual(len(self.fake_prompts()), 1)
+            # 无代码改动跳过审查：round=0 的占位记录不计为真实审查轮次
             self.assertEqual(snap["review_history"][0]["verdict"], "SKIPPED_NO_CODE_CHANGES")
+            self.assertEqual(snap["final_brief"]["review"]["rounds"], 0)
+            self.assertEqual(snap["final_brief"]["executor"], "pi")
+            self.assertEqual(snap["final_brief"]["switch_trail"], [])
+            self.assertIn("durations", snap["final_brief"]["stats"])
             self.assertIn("调研结论", snap["result"])
         finally:
             client.close()
