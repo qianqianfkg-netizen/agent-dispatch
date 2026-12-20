@@ -56,6 +56,17 @@
 
 状态快照：[p0/mcp-agy-write-task.json](p0/mcp-agy-write-task.json)、[p0/mcp-agy-question-task.json](p0/mcp-agy-question-task.json)、[p0/mcp-agy-cancel-task.json](p0/mcp-agy-cancel-task.json)。
 
+## 七、正式上线后的权限收回验收项（用户 2026-12-20 指定，不可遗漏）
+
+现状：Codex 两项权限放宽（`~/.codex/config.toml` 的 `writable_roots` 含 `~/.pi`、`~/.oil-delegate`，`network_access = true`）**暂时保留**，不再扩大；MCP 入口配置当前已恢复删除。
+
+触发条件：新调度器**正式安装**、且 **ChatGPT 桌面端与 Antigravity 桌面端均可正常派活**后执行：
+
+1. 备份 `~/.codex/config.toml`（另存可回滚副本）。
+2. 只撤销上述两项放宽（移除 `~/.pi` / `~/.oil-delegate` 可写根与 `network_access = true`），不动其他设置。
+3. 用两个桌面端重新验证：派活、写入、续接读取、提问与回复、取消，五项全通过才正式完成权限收回。
+4. 任何一项失败：**停止收回并保留备份恢复原状，向用户报告原因**，不得默默跳过或再次扩大权限。
+
 ## 六、回滚与清理（V7 部分）
 
 - `~/.gemini/config/mcp_config.json` 已恢复为测试前内容（0 字节）；`~/.gemini/antigravity/mcp/agent_dispatch*` 工具声明目录已删除；AGY 测试用调度器服务器进程（24211 / 24773 / 24906）与 ChatGPT 桌面端拉起的服务器进程（25163）已终止。
