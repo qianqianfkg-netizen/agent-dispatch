@@ -67,6 +67,7 @@ class SchedulerConfig:
     review_skill_path: str = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
     approval_ttl_sec: float = 300.0
     stall_after_sec: float = 300.0
+    config_path: str | None = None
     routes: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_ROUTES))
     paid_fallbacks: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PAID_FALLBACKS))
 
@@ -74,6 +75,7 @@ class SchedulerConfig:
     def load(cls, state_dir: str | Path, config_path: str | None = None) -> "SchedulerConfig":
         cfg = cls(state_dir=Path(state_dir))
         if config_path:
+            cfg.config_path = str(Path(config_path).expanduser().resolve())
             data = json.loads(Path(config_path).read_text(encoding="utf-8"))
             for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model",
                         "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec"):
@@ -193,10 +195,85 @@ class Scheduler:
         self._active_tasks: dict[str, dict[str, Any]] = {}
         self._task_guard_depth: dict[str, int] = {}
         self._catalog_cache: dict[str, tuple[float, set[tuple[str, str]]]] = {}
-        self._watch_lock = threading.RLock()
+        # _registry_lock 仅保护上述全局映射字典；不用于包裹任何业务调用或阻塞步骤
+        self._registry_lock = threading.RLock()
+        # _task_locks：每个任务一把可重入锁，同一任务的状态操作串行化（防跨任务卡死 -> 按任务分锁）
+        self._task_locks: dict[str, threading.RLock] = {}
+        self._task_guard_locks: dict[str, threading.Lock] = {}
+        # 每任务 in_flight 计数：长耗时阻塞步骤执行期间计数>0，防止重入 _drive
+        self._in_flight: dict[str, int] = {}
+        # 活跃阻塞步骤（如 verify / B2 审查）的可停止句柄
+        self._active_blockers: dict[str, dict[str, Any]] = {}
         self._watch_stop = threading.Event()
         self._watcher = threading.Thread(target=self._watch_loop, daemon=True)
         self._watcher.start()
+
+    # ------------------------------------------------------------------ locks
+    def _lock_for(self, task_id: str) -> threading.RLock:
+        with self._registry_lock:
+            lock = self._task_locks.get(task_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._task_locks[task_id] = lock
+            return lock
+
+    def _mark_in_flight(self, task_id: str) -> None:
+        with self._registry_lock:
+            self._in_flight[task_id] = self._in_flight.get(task_id, 0) + 1
+
+    def _unmark_in_flight(self, task_id: str) -> None:
+        with self._registry_lock:
+            left = self._in_flight.get(task_id, 0) - 1
+            if left > 0:
+                self._in_flight[task_id] = left
+            else:
+                self._in_flight.pop(task_id, None)
+
+    def _is_in_flight(self, task_id: str) -> bool:
+        with self._registry_lock:
+            return self._in_flight.get(task_id, 0) > 0
+
+    def _register_blocker(self, task_id: str, blocker: dict[str, Any]) -> None:
+        with self._registry_lock:
+            self._active_blockers.setdefault(task_id, {})[blocker["id"]] = blocker
+
+    def _unregister_blocker(self, task_id: str, blocker: dict[str, Any]) -> None:
+        with self._registry_lock:
+            bucket = self._active_blockers.get(task_id)
+            if bucket is not None:
+                bucket.pop(blocker["id"], None)
+                if not bucket:
+                    self._active_blockers.pop(task_id, None)
+
+    def _request_cancel(self, task_id: str) -> dict[str, Any] | None:
+        """置 cancel_requested 并停止该任务当前的阻塞进程（verify / B2 审查）。"""
+        with self._registry_lock:
+            task = self._active_tasks.get(task_id)
+            if task is not None:
+                task["cancel_requested"] = True
+            blockers = list((self._active_blockers.get(task_id) or {}).values())
+        for blocker in blockers:
+            try:
+                proc = blocker.get("proc")
+                if proc is not None and proc.poll() is None:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        return task
+
+    def _cancel_requested(self, task: dict[str, Any]) -> bool:
+        if task.get("cancel_requested"):
+            return True
+        if self._cancelled_on_disk(task):
+            task["cancel_requested"] = True
+            return True
+        return False
 
     # ------------------------------------------------------------------ storage
     def _task_path(self, task_id: str) -> Path:
@@ -237,8 +314,18 @@ class Scheduler:
 
     @contextmanager
     def _task_guard(self, task_id: str):
-        """跨进程任务级互斥锁（同进程可重入）。"""
-        with self._watch_lock:
+        """跨进程任务级互斥锁（同进程可重入）。
+
+        同进程内的互斥锁必须是 RLock：_stop_task 持有 guard 时会在
+        _stop_task_locked 里调用 _save，而 _save 会再次进入 _task_guard，
+        非重入锁会造成同线程自死锁（cancel 卡死）。
+        """
+        with self._registry_lock:
+            lock = self._task_guard_locks.get(task_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._task_guard_locks[task_id] = lock
+        with lock:
             depth = self._task_guard_depth.get(task_id, 0)
             if depth > 0:
                 self._task_guard_depth[task_id] = depth + 1
@@ -269,12 +356,13 @@ class Scheduler:
         if disk is not None and disk.get("status") == "cancelled":
             task.clear()
             task.update(disk)
-            self._active_tasks[task["id"]] = task
+            with self._registry_lock:
+                self._active_tasks[task["id"]] = task
             return True
         return False
 
     def _save(self, task: dict[str, Any]) -> bool:
-        with self._watch_lock:
+        with self._lock_for(task["id"]):
             with self._task_guard(task["id"]):
                 stats = self._ensure_stats(task)
                 if task.get("status") in ("completed", "failed", "cancelled") and stats.get("completed_at") is None:
@@ -286,9 +374,11 @@ class Scheduler:
                 if disk is not None and disk.get("status") == "cancelled" and task.get("status") != "cancelled":
                     task.clear()
                     task.update(disk)
-                    self._active_tasks[task["id"]] = task
+                    with self._registry_lock:
+                        self._active_tasks[task["id"]] = task
                     return False
-                self._active_tasks[task["id"]] = task
+                with self._registry_lock:
+                    self._active_tasks[task["id"]] = task
                 task["updated_at"] = _now()
                 path = self._task_path(task["id"])
                 tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
@@ -306,13 +396,15 @@ class Scheduler:
             return None
 
     def _load(self, task_id: str) -> dict[str, Any] | None:
-        with self._watch_lock:
+        with self._lock_for(task_id):
             disk = self._load_disk(task_id)
-            active = self._active_tasks.get(task_id)
+            with self._registry_lock:
+                active = self._active_tasks.get(task_id)
             if disk is None:
                 return active
             if active is None:
-                self._active_tasks[task_id] = disk
+                with self._registry_lock:
+                    self._active_tasks[task_id] = disk
                 return disk
             if active is not disk:
                 active.clear()
@@ -339,7 +431,8 @@ class Scheduler:
 
     # ------------------------------------------------------------------ probes
     def _catalog(self, model_request: str) -> set[tuple[str, str]]:
-        cached = self._catalog_cache.get(model_request)
+        with self._registry_lock:
+            cached = self._catalog_cache.get(model_request)
         if cached is not None and time.time() - cached[0] < 60:
             return cached[1]
         env = dict(os.environ, PI_OFFLINE="1")
@@ -353,7 +446,8 @@ class Scheduler:
                     rows.add((parts[0], parts[1]))
         except Exception:
             rows = set()
-        self._catalog_cache[model_request] = (time.time(), rows)
+        with self._registry_lock:
+            self._catalog_cache[model_request] = (time.time(), rows)
         return rows
 
     def _hub_query(self, provider: str, model: str) -> dict[str, Any]:
@@ -473,13 +567,29 @@ class Scheduler:
 
     # ------------------------------------------------------------------ Pi RPC run loop
     def _runtime_of(self, task: dict[str, Any]) -> dict[str, Any]:
-        return self._runtime.setdefault(task["id"], {
-            "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
-            "model_mismatch": None, "process_exited": False,
-            "session_expected": None, "session_mismatch": None,
-            "last_event_at": None, "process_started_at": None, "active_tools": {}, "pending_tools": {},
-            "retrying": False, "abort_for_repeat": False,
-        })
+        with self._registry_lock:
+            rt = self._runtime.get(task["id"])
+            if rt is None:
+                rt = self._runtime.setdefault(task["id"], {
+                    "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
+                    "model_mismatch": None, "process_exited": False,
+                    "session_expected": None, "session_mismatch": None,
+                    "last_event_at": None, "process_started_at": None, "active_tools": {}, "pending_tools": {},
+                    "retrying": False, "abort_for_repeat": False,
+                })
+            return rt
+
+    def _get_rpc(self, task_id: str) -> PiRpc | None:
+        with self._registry_lock:
+            return self._rpcs.get(task_id)
+
+    def _pop_rpc(self, task_id: str) -> PiRpc | None:
+        with self._registry_lock:
+            return self._rpcs.pop(task_id, None)
+
+    def _set_rpc(self, task_id: str, rpc: PiRpc) -> None:
+        with self._registry_lock:
+            self._rpcs[task_id] = rpc
 
     def _current_change_fingerprint(self, task: dict[str, Any]) -> str:
         return ""
@@ -668,7 +778,8 @@ class Scheduler:
 
     def _progress_of(self, task: dict[str, Any], now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
-        rt = self._runtime.get(task["id"], {})
+        with self._registry_lock:
+            rt = self._runtime.get(task["id"], {})
         status = task.get("status")
         created = task.get("created_at") or now
         waited = round(max(0.0, now - float(created)), 2)
@@ -698,7 +809,7 @@ class Scheduler:
                 return {**base, "classification": "model_retry", "can_continue": True, "should_stop": False,
                         "last_activity": "模型请求重试中"}
             if quiet >= float(self.cfg.stall_after_sec):
-                rpc = self._rpcs.get(task["id"])
+                rpc = self._get_rpc(task["id"])
                 alive = rpc is not None and rpc.proc.poll() is None
                 return {**base, "classification": "stalled" if alive else "disconnected",
                         "can_continue": bool(alive), "should_stop": True,
@@ -761,7 +872,7 @@ class Scheduler:
         return None, "会话身份校验失败：等待 get_state 响应超时，未发送任务"
 
     def _start_pi(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
-        with self._watch_lock:
+        with self._lock_for(task["id"]):
             self._start_pi_locked(task, provider, exact_model, prompt, resume)
 
     def _start_pi_locked(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
@@ -809,23 +920,24 @@ class Scheduler:
         rpc = PiRpc(argv, str(Path(workdir)), env=self._pi_env(task))
         task["executor_pid"] = rpc.proc.pid
         self._update_lock_file(task)
-        self._rpcs[task["id"]] = rpc
+        self._set_rpc(task["id"], rpc)
         started_at = time.time()
-        self._runtime[task["id"]] = {
-            "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
-            "model_mismatch": None, "process_exited": False,
-            "session_expected": expected_session, "session_mismatch": None,
-            "last_event_at": started_at, "process_started_at": started_at,
-            "active_tools": {}, "pending_tools": {}, "retrying": False, "abort_for_repeat": False,
-            "stats_role": "B1", "prompt_sent_monotonic": None, "executor": "pi",
-            "pending_usage": None,
-        }
+        with self._registry_lock:
+            self._runtime[task["id"]] = {
+                "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
+                "model_mismatch": None, "process_exited": False,
+                "session_expected": expected_session, "session_mismatch": None,
+                "last_event_at": started_at, "process_started_at": started_at,
+                "active_tools": {}, "pending_tools": {}, "retrying": False, "abort_for_repeat": False,
+                "stats_role": "B1", "prompt_sent_monotonic": None, "executor": "pi",
+                "pending_usage": None,
+            }
         self._mark_actual_start(task)
         rpc.send({"id": "state", "type": "get_state"})
-        sid, session_error = self._wait_for_pi_session(task, rpc, self._runtime[task["id"]])
+        sid, session_error = self._wait_for_pi_session(task, rpc, self._runtime_of(task))
         if session_error is not None:
             rpc.close()
-            self._rpcs.pop(task["id"], None)
+            self._pop_rpc(task["id"])
             self._release_write_lock(task)
             task.pop("executor_pid", None)
             task["status"] = "failed"
@@ -835,13 +947,17 @@ class Scheduler:
             return
         self._on_pi_session_ready(task, extra_args)
         # 握手完成后才开始计模型等待，避免把 _wait_for_pi_session 算进 model_wait_sec
-        self._runtime[task["id"]]["prompt_sent_monotonic"] = time.monotonic()
+        self._runtime_of(task)["prompt_sent_monotonic"] = time.monotonic()
         rpc.send({"id": f"prompt-{task['id']}", "type": "prompt", "message": prompt})
         self._save(task)
         self._pump(task)
 
     def _pump(self, task: dict[str, Any]) -> None:
-        rpc = self._rpcs.get(task["id"])
+        with self._lock_for(task["id"]):
+            self._pump_locked(task)
+
+    def _pump_locked(self, task: dict[str, Any]) -> None:
+        rpc = self._get_rpc(task["id"])
         if rpc is None:
             return
         rt = self._runtime_of(task)
@@ -1038,7 +1154,7 @@ class Scheduler:
         prev_provider = task.get("current_provider")
         rt_now = self._runtime_of(task)
         self._finalize_run_stats(task, rt_now)
-        old_rpc = self._rpcs.pop(task["id"], None)
+        old_rpc = self._pop_rpc(task["id"])
         if old_rpc is not None:
             old_rpc.close()
         if not self._release_write_lock(task):
@@ -1124,47 +1240,93 @@ class Scheduler:
     def _watch_loop(self) -> None:
         while not self._watch_stop.wait(0.15):
             try:
-                with self._watch_lock:
-                    for task_id in list(self._rpcs):
+                with self._registry_lock:
+                    task_ids = list(self._rpcs)
+                for task_id in task_ids:
+                    # 单个任务持其自己的 task_lock：只与同任务的 wait/reply/cancel 串行，
+                    # 不阻塞其他任务，也避免与 wait/reply 并发抢读 cursor 或重复触发 B2 审查
+                    with self._lock_for(task_id):
+                        rpc = self._get_rpc(task_id)
+                        if rpc is None:
+                            continue
                         task = self._load(task_id)
                         if task is None:
                             continue
-                        terminal = task.get("status") in ("cancelled", "failed", "completed")
-                        if not terminal:
-                            try:
-                                self._pump(task)
-                            except Exception:
-                                continue
-                        rt = self._runtime.get(task_id) or {}
-                        terminal = task.get("status") in ("cancelled", "failed", "completed")
-                        if rt.get("abort_for_repeat") or rt.get("cleanup_executor") or terminal:
-                            self._finalize_run_stats(task, rt)
-                            rpc = self._rpcs.pop(task_id, None)
-                            if rpc is not None:
-                                rpc.close(timeout=0.5)
-                            self._release_write_lock(task)
-                            rt["abort_for_repeat"] = False
-                            rt["cleanup_executor"] = False
-                            self._save(task)
+                        try:
+                            terminal = task.get("status") in ("cancelled", "failed", "completed")
+                            if not terminal and not self._is_in_flight(task_id):
+                                try:
+                                    self._pump_locked(task)
+                                except Exception:
+                                    pass
+                            rt = self._runtime_of(task)
+                            terminal = task.get("status") in ("cancelled", "failed", "completed")
+                            if rt.get("abort_for_repeat") or rt.get("cleanup_executor") or terminal:
+                                self._finalize_run_stats(task, rt)
+                                rpc = self._pop_rpc(task_id)
+                                if rpc is not None:
+                                    rpc.close(timeout=0.5)
+                                self._release_write_lock(task)
+                                rt["abort_for_repeat"] = False
+                                rt["cleanup_executor"] = False
+                                self._save(task)
+                        except Exception:
+                            continue
             except Exception:
                 continue
 
     def _drive(self, task: dict[str, Any]) -> None:
         """Pump until terminal/question/blocked or needs wait."""
-        with self._watch_lock:
+        with self._lock_for(task["id"]):
+            if self._is_in_flight(task["id"]):
+                # 同任务已有阻塞步骤在运行：不重入，不并发抢读 cursor/重复触发审查
+                return
             self._drive_locked(task)
 
     def _pre_drive_check(self, task: dict[str, Any]) -> None:
         return
 
+    def _call_blocking(self, task: dict[str, Any], fn, proc_getter=None):
+        """执行长耗时阻塞步骤（verify / B2 审查 等）。
+
+        调用方持 task_lock；本方法释放它并在结束时重新取锁，使同任务的 cancel
+        能及时置 cancel_requested 并停止阻塞进程（例如 kill 审查 Pi）。
+        """
+        task_id = task["id"]
+        blocker: dict[str, Any] = {"id": f"block-{threading.get_ident()}-{time.time_ns()}", "proc": None}
+        self._mark_in_flight(task_id)
+        self._register_blocker(task_id, blocker)
+        lock = self._lock_for(task_id)
+        # RLock 可能被同一线程嵌套持有（wait/reply/dispatch 外层再次进入 _lock_for）；
+        # 必须整体释放到 0 层，cancel 才能及时拿到 task_lock 生效。
+        saved_depth = None
+        if hasattr(lock, "_release_save"):
+            saved_depth = lock._release_save()
+        else:  # pragma: no cover - 非 CPython 回退
+            lock.release()
+        try:
+            return fn()
+        finally:
+            self._unregister_blocker(task_id, blocker)
+            self._unmark_in_flight(task_id)
+            if saved_depth is not None:
+                lock._acquire_restore(saved_depth)
+            else:  # pragma: no cover
+                lock.acquire()
+
+    def _set_blocker_proc(self, task_id: str, proc) -> None:
+        with self._registry_lock:
+            for blocker in (self._active_blockers.get(task_id) or {}).values():
+                blocker["proc"] = proc
+
     def _drive_locked(self, task: dict[str, Any]) -> None:
         self._pre_drive_check(task)
         for _ in range(20):
-            self._pump(task)
+            self._pump_locked(task)
             rt = self._runtime_of(task)
             if rt.get("abort_for_repeat") or rt.get("cleanup_executor"):
                 self._finalize_run_stats(task, rt)
-                rpc = self._rpcs.pop(task["id"], None)
+                rpc = self._pop_rpc(task["id"])
                 if rpc is not None:
                     rpc.close(timeout=0.5)
                 self._release_write_lock(task)
@@ -1178,7 +1340,7 @@ class Scheduler:
             kind = self._failure_kind_of(task)
             if kind is None:
                 self._finalize_run_stats(task, rt)
-                done_rpc = self._rpcs.pop(task["id"], None)
+                done_rpc = self._pop_rpc(task["id"])
                 if done_rpc is not None:
                     done_rpc.close()
                 self._release_write_lock(task)
@@ -1197,8 +1359,7 @@ class Scheduler:
 
     # ------------------------------------------------------------------ public api
     def dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
-        with self._watch_lock:
-            return self._dispatch_locked(args)
+        return self._dispatch_locked(args)
 
     def _dispatch_locked(self, args: dict[str, Any]) -> dict[str, Any]:
         project = str(Path(str(args.get("project") or ".")).expanduser().resolve())
@@ -1237,22 +1398,25 @@ class Scheduler:
             self._save(task)
             return self._snapshot(task)
         self._prepare_task(task, args)
-        self._preflight(task)
-        self._save(task)
-        if task.get("status") in ("failed", "blocked_needs_decision"):
-            return self._snapshot(task)
-        usable, skipped = self._resolve_providers(task)
-        task["provider_plan"] = usable
-        if not usable:
-            task["status"] = "blocked_needs_decision"
-            task["decision"] = self._decision(task, skipped, "no_available_provider", locked=bool(task.get("locked_provider")))
-            task["current_step"] = "blocked_needs_decision"
+        # 整仓拷贝（_preflight）是长耗时阻塞步骤：先释放该任务的 task_lock，
+        # 不持 registry 锁，也不阻塞其他任务
+        with self._lock_for(task_id):
+            self._call_blocking(task, lambda: self._preflight(task))
+            self._save(task)
+            if task.get("status") in ("failed", "blocked_needs_decision"):
+                return self._snapshot(task)
+            usable, skipped = self._resolve_providers(task)
+            task["provider_plan"] = usable
+            if not usable:
+                task["status"] = "blocked_needs_decision"
+                task["decision"] = self._decision(task, skipped, "no_available_provider", locked=bool(task.get("locked_provider")))
+                task["current_step"] = "blocked_needs_decision"
+                self._save(task)
+                return self._snapshot(task)
+            provider, exact_model = usable[0]
+            self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
             self._save(task)
             return self._snapshot(task)
-        provider, exact_model = usable[0]
-        self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
-        self._save(task)
-        return self._snapshot(task)
 
     def wait(self, task_id: str, timeout_sec: float = 30.0) -> dict[str, Any]:
         task = self._load(task_id)
@@ -1260,7 +1424,7 @@ class Scheduler:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
         deadline = time.time() + max(0.1, min(float(timeout_sec), 120.0))
         while True:
-            with self._watch_lock:
+            with self._lock_for(task_id):
                 refreshed = self._load(task_id)
                 if refreshed is not None:
                     task = refreshed
@@ -1294,7 +1458,7 @@ class Scheduler:
         self._save(task)
 
     def reply(self, task_id: str, answer: str) -> dict[str, Any]:
-        with self._watch_lock:
+        with self._lock_for(task_id):
             return self._reply_locked(task_id, answer)
 
     def _reply_locked(self, task_id: str, answer: str) -> dict[str, Any]:
@@ -1302,13 +1466,13 @@ class Scheduler:
         if task is None:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
         if task["status"] == "waiting_question" and task.get("question"):
-            rpc = self._rpcs.get(task_id)
+            rpc = self._get_rpc(task_id)
             rt = self._runtime_of(task)
             alive = (rpc is not None and rpc.proc.poll() is None
                      and not rt.get("process_exited") and not rt.get("settled"))
             if not alive:
                 self._mark_question_executor_lost(task, answer)
-                self._rpcs.pop(task_id, None)
+                self._pop_rpc(task_id)
                 if rpc is not None:
                     rpc.close(timeout=0.5)
                 self._release_write_lock(task)
@@ -1326,7 +1490,7 @@ class Scheduler:
                 self._mark_question_executor_lost(
                     task, answer,
                     detail="回答发送失败：执行器接收通道已关闭或失联；已保留问题与回答，不自动切换 Provider 或报告完成")
-                self._rpcs.pop(task_id, None)
+                self._pop_rpc(task_id)
                 rpc.close(timeout=0.5)
                 self._release_write_lock(task)
                 self._save(task)
@@ -1428,7 +1592,7 @@ class Scheduler:
         return self._snapshot(task)
 
     def get(self, task_id: str) -> dict[str, Any]:
-        with self._watch_lock:
+        with self._lock_for(task_id):
             task = self._load(task_id)
             if task is None:
                 return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
@@ -1436,7 +1600,7 @@ class Scheduler:
             return self._snapshot(task)
 
     def _stop_task(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
-        with self._watch_lock:
+        with self._lock_for(task["id"]):
             with self._task_guard(task["id"]):
                 disk = self._load_disk(task["id"])
                 if disk is not None:
@@ -1444,16 +1608,20 @@ class Scheduler:
                         if disk.get("status") != task.get("status") or disk.get("updated_at", 0) > task.get("updated_at", 0):
                             task.clear()
                             task.update(disk)
-                            self._active_tasks[task["id"]] = task
+                            with self._registry_lock:
+                                self._active_tasks[task["id"]] = task
                         return True
                     if float(disk.get("updated_at") or 0) > float(task.get("updated_at") or 0):
                         task.clear()
                         task.update(disk)
-                        self._active_tasks[task["id"]] = task
+                        with self._registry_lock:
+                            self._active_tasks[task["id"]] = task
                 return self._stop_task_locked(task, reason, approval_status)
 
     def _stop_task_locked(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
-        rpc = self._rpcs.pop(task["id"], None)
+        # 保留 _rpcs 中的句柄直到终止握手完成，否则 _pump 取不到 rpc，
+        # 会空等 10 秒超时（cancel 卡顿、daemon 无法及时空闲退出）。
+        rpc = self._get_rpc(task["id"])
         stopped = True
         if rpc is not None:
             if getattr(rpc, "supports_abort", True):
@@ -1467,6 +1635,7 @@ class Scheduler:
                         break
                     time.sleep(0.1)
             rpc.close(timeout=0.5)
+            self._pop_rpc(task["id"])
             if rpc.proc.poll() is None:
                 try:
                     rpc.proc.kill()
@@ -1492,7 +1661,10 @@ class Scheduler:
         return True
 
     def cancel(self, task_id: str) -> dict[str, Any]:
-        with self._watch_lock:
+        # 先置 cancel_requested 并停止该任务当前的阻塞步骤（verify / B2 审查），
+        # 再取 task_lock 完成停止；此时阻塞方释放了 task_lock，cancel 能及时生效。
+        self._request_cancel(task_id)
+        with self._lock_for(task_id):
             task = self._load(task_id)
             if task is None:
                 return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}

@@ -19,9 +19,16 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 try:
-    from .daemon import daemon_socket_path
+    from .daemon import config_fingerprint, daemon_socket_path
 except ImportError:  # run as a script
-    from daemon import daemon_socket_path
+    from daemon import config_fingerprint, daemon_socket_path
+
+CONNECTION_ERRORS = (FileNotFoundError, ConnectionRefusedError, BrokenPipeError,
+                     ConnectionResetError, TimeoutError)
+
+
+class DaemonConfigMismatch(RuntimeError):
+    """同一 state_dir 上已有 daemon 使用了不同的 --config。"""
 
 TOOL_SPEC = {
     "name": "agent_dispatch",
@@ -65,7 +72,15 @@ def send(obj: dict) -> None:
     sys.stdout.flush()
 
 
+def _check_socket_owner(socket_path: Path) -> None:
+    """拒绝连接非本用户所有的 socket。"""
+    st = os.stat(socket_path)
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"拒绝连接到非本用户所有的调度器 socket: {socket_path} (uid={st.st_uid})")
+
+
 def _send_daemon_request(socket_path: Path, action: str, arguments: dict, timeout: float) -> dict:
+    _check_socket_owner(socket_path)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
@@ -79,7 +94,8 @@ def _send_daemon_request(socket_path: Path, action: str, arguments: dict, timeou
                 break
             data += chunk
         if not data:
-            raise RuntimeError("daemon closed connection without response")
+            # daemon 无响应就关闭连接：视为连接失败，交给上层重连
+            raise ConnectionResetError("daemon closed connection without response")
         return json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
     finally:
         try:
@@ -88,89 +104,157 @@ def _send_daemon_request(socket_path: Path, action: str, arguments: dict, timeou
             pass
 
 
-def _ping(socket_path: Path, timeout: float = 0.5) -> bool:
+def _ping_response(socket_path: Path, timeout: float = 0.5) -> dict | None:
     if not socket_path.exists():
-        return False
+        return None
     try:
         resp = _send_daemon_request(socket_path, "ping", {}, timeout)
-        return bool(resp.get("ok"))
+        return resp if isinstance(resp, dict) else None
     except Exception:
-        return False
+        return None
+
+
+def _ping(socket_path: Path, timeout: float = 0.5) -> bool:
+    resp = _ping_response(socket_path, timeout)
+    return bool(resp and resp.get("ok"))
+
+
+def _fingerprint_status(socket_path: Path, config_path: str | None) -> str:
+    """返回 ok / replace / stale；配置不一致且有活跃宿主或任务时直接抛错。"""
+    expected = config_fingerprint(config_path)
+    resp = _ping_response(socket_path)
+    if not resp or not resp.get("ok"):
+        return "stale"
+    actual = resp.get("config_fingerprint")
+    if actual is None:
+        # 旧版 daemon 没有指纹：拒绝在未知配置上复用
+        raise DaemonConfigMismatch(
+            f"已有共享调度器缺少配置指纹，无法确认配置一致；请重启调度器后重试 (socket={socket_path})")
+    if actual == expected:
+        return "ok"
+    hosts = int(resp.get("active_hosts") or 0)
+    live_tasks = int(resp.get("live_tasks") or 0)
+    if hosts == 0 and live_tasks == 0:
+        # 无任何活跃宿主且无活动执行器：可安全替换空闲 daemon，绝不静默复用旧配置
+        return "replace"
+    raise DaemonConfigMismatch(
+        f"同一 state_dir 已有调度器使用了不同配置：已有指纹 {actual}，当前 {expected}；"
+        "请为不同 --config 使用不同 state_dir，或先关闭旧调度器（不静默复用旧 daemon 配置）")
+
+
+def _ensure_fingerprint(socket_path: Path, config_path: str | None) -> None:
+    status = _fingerprint_status(socket_path, config_path)
+    if status != "ok":
+        raise DaemonConfigMismatch(
+            f"共享调度器配置指纹校验未通过（state={status}, socket={socket_path}），拒绝静默复用旧 daemon 配置")
+
+
+def _start_daemon(state_dir: Path, config_path: str | None, socket_path: Path) -> None:
+    if socket_path.exists() or socket_path.is_symlink():
+        try:
+            socket_path.unlink()
+        except OSError:
+            pass
+    cmd = [sys.executable, str(HERE / "daemon.py"), "--state-dir", str(state_dir)]
+    if config_path:
+        cmd.extend(["--config", str(Path(config_path).expanduser().resolve())])
+    log_path = state_dir / "daemon.log"
+    with open(log_path, "ab") as log_file:
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+            start_new_session=True, env=env, close_fds=True,
+        )
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        if _ping(socket_path):
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"调度器进程启动超时，详见 {state_dir / 'daemon.log'}")
 
 
 def ensure_daemon(state_dir: Path, config_path: str | None) -> Path:
     state_dir = state_dir.expanduser().resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
     socket_path = daemon_socket_path(state_dir)
-    if _ping(socket_path):
-        return socket_path
     lock_path = state_dir / "daemon.start.lock"
-    with open(lock_path, "a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            if _ping(socket_path):
-                return socket_path
-            if socket_path.exists():
-                try:
-                    socket_path.unlink()
-                except OSError:
-                    pass
-            cmd = [sys.executable, str(HERE / "daemon.py"), "--state-dir", str(state_dir)]
-            if config_path:
-                cmd.extend(["--config", str(Path(config_path).expanduser().resolve())])
-            log_path = state_dir / "daemon.log"
-            with open(log_path, "ab") as log_file:
-                env = dict(os.environ)
-                env["PYTHONUNBUFFERED"] = "1"
-                subprocess.Popen(
-                    cmd, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
-                    start_new_session=True, env=env, close_fds=True,
-                )
-            deadline = time.time() + 15.0
-            while time.time() < deadline:
-                if _ping(socket_path):
-                    return socket_path
-                time.sleep(0.05)
-            raise RuntimeError(f"调度器进程启动超时，详见 {state_dir / 'daemon.log'}")
-        finally:
+    for _ in range(3):
+        status = _fingerprint_status(socket_path, config_path)
+        if status == "ok":
+            return socket_path
+        if status == "replace":
+            # 旧 daemon 空闲且无活跃宿主：请求其退出并等 socket 消失（不持 start.lock，
+            # 旧 daemon 退出清理需要拿 start.lock 比对 inode 后 unlink）
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                _send_daemon_request(socket_path, "__shutdown_if_idle", {}, 2.0)
             except Exception:
                 pass
+            deadline = time.time() + 6.0
+            while time.time() < deadline and socket_path.exists():
+                time.sleep(0.05)
+            continue
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                status2 = _fingerprint_status(socket_path, config_path)
+                if status2 == "ok":
+                    return socket_path
+                if status2 == "stale":
+                    _start_daemon(state_dir, config_path, socket_path)
+                    if _fingerprint_status(socket_path, config_path) != "ok":
+                        raise DaemonConfigMismatch(
+                            f"同一 state_dir 已有调度器使用了不同配置（socket={socket_path}），"
+                            "拒绝静默复用旧 daemon 配置")
+                    return socket_path
+                # status2 == "replace"：释放锁后由外层循环安全替换旧 daemon
+            finally:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+    raise DaemonConfigMismatch(
+        f"同一 state_dir 的共享调度器配置不一致且无法安全替换（已重试） (socket={socket_path})")
 
 
-def call(scheduler, args: dict) -> dict:
-    """Proxy one action to the shared daemon (scheduler arg kept for backward compatibility)."""
-    state_dir = Path(os.environ.get("AGENT_DISPATCH_STATE_DIR") or os.path.expanduser(
-        "~/.local/state/agent-dispatch")).expanduser().resolve()
-    config_path = None
-    if scheduler is not None and getattr(scheduler, "cfg", None) is not None:
-        state_dir = Path(scheduler.cfg.state_dir).resolve()
+def _register_host(socket_path: Path) -> str | None:
+    host_id = f"{os.getpid()}-{time.time_ns()}"
+    try:
+        resp = _send_daemon_request(socket_path, "__register_host",
+                                    {"host_id": host_id, "pid": os.getpid()}, 2.0)
+        return host_id if resp.get("ok") else None
+    except Exception:
+        return None
+
+
+def _unregister_host(socket_path: Path, host_id: str | None) -> None:
+    if not host_id:
+        return
+    try:
+        _send_daemon_request(socket_path, "__unregister_host", {"host_id": host_id}, 2.0)
+    except Exception:
+        pass
+
+
+def _timeout_for(action: str, args: dict) -> float:
+    if action == "wait":
+        return max(30.0, float(args.get("timeout_sec") or 30) + 30.0)
+    return 330.0
+
+
+def _daemon_call(state_dir: Path, config_path: str | None, args: dict) -> dict:
+    """向共享 daemon 发请求；连接失败（含空闲退出的 daemon）自动拉起并重试一次。"""
+    action = str(args.get("action") or "")
+    timeout = _timeout_for(action, args)
     socket_path = ensure_daemon(state_dir, config_path)
-    action = str(args.get("action") or "")
-    timeout = 330.0
-    if action == "wait":
-        timeout = max(30.0, float(args.get("timeout_sec") or 30) + 30.0)
     try:
         resp = _send_daemon_request(socket_path, action, args, timeout)
-    except Exception as exc:  # noqa: BLE001
-        return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
-                "isError": True}
-    if not resp.get("ok"):
-        return {"content": [{"type": "text", "text": json.dumps({"error": resp.get("error") or "daemon error"},
-                                                                 ensure_ascii=False)}],
-                "isError": True}
-    return {"content": [{"type": "text", "text": json.dumps(resp.get("result"), ensure_ascii=False)}],
-            "isError": False}
-
-
-def _daemon_call(socket_path: Path, args: dict) -> dict:
-    action = str(args.get("action") or "")
-    timeout = 330.0
-    if action == "wait":
-        timeout = max(30.0, float(args.get("timeout_sec") or 30) + 30.0)
-    try:
-        resp = _send_daemon_request(socket_path, action, args, timeout)
+    except CONNECTION_ERRORS:
+        socket_path = ensure_daemon(state_dir, config_path)
+        try:
+            resp = _send_daemon_request(socket_path, action, args, timeout)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(str(exc)) from exc
     if not resp.get("ok"):
@@ -178,7 +262,30 @@ def _daemon_call(socket_path: Path, args: dict) -> dict:
     return resp.get("result")
 
 
-def handle(socket_path: Path, msg: dict) -> None:
+def _state_and_config(scheduler) -> tuple[Path, str | None]:
+    state_dir = Path(os.environ.get("AGENT_DISPATCH_STATE_DIR") or os.path.expanduser(
+        "~/.local/state/agent-dispatch")).expanduser().resolve()
+    config_path = None
+    if scheduler is not None and getattr(scheduler, "cfg", None) is not None:
+        state_dir = Path(scheduler.cfg.state_dir).resolve()
+        config_path = getattr(scheduler.cfg, "config_path", None)
+    return state_dir, config_path
+
+
+def call(scheduler, args: dict) -> dict:
+    """Proxy one action to the shared daemon (scheduler arg kept for backward compatibility)."""
+    state_dir, config_path = _state_and_config(scheduler)
+    try:
+        result = _daemon_call(state_dir, config_path, args)
+    except Exception as exc:  # noqa: BLE001
+        return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                "isError": True}
+    return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+            "isError": False}
+
+
+def handle(socket_path: Path, msg: dict, state_dir: Path | None = None,
+           config_path: str | None = None) -> None:
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
@@ -198,8 +305,13 @@ def handle(socket_path: Path, msg: dict) -> None:
         if params.get("name") == "agent_dispatch":
             arguments = params.get("arguments") or {}
             try:
+                target_state = state_dir
+                if target_state is None:
+                    target_state = Path(os.environ.get("AGENT_DISPATCH_STATE_DIR") or os.path.expanduser(
+                        "~/.local/state/agent-dispatch")).expanduser().resolve()
+                result_value = _daemon_call(target_state, config_path, arguments)
                 result = {"content": [{"type": "text", "text": json.dumps(
-                    _daemon_call(socket_path, arguments), ensure_ascii=False)}], "isError": False}
+                    result_value, ensure_ascii=False)}], "isError": False}
             except Exception as exc:  # noqa: BLE001
                 result = {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
                           "isError": True}
@@ -224,25 +336,21 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"agent-dispatch daemon unavailable: {exc}\n")
         return 1
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except Exception:
-            continue
-        handle(socket_path, msg)
+    host_id = _register_host(socket_path)
     try:
-        resp = _send_daemon_request(socket_path, "__shutdown_if_idle", {}, 2.0)
-        if resp.get("shutdown"):
-            deadline = time.time() + 2.0
-            while time.time() < deadline:
-                if not socket_path.exists() or not _ping(socket_path, 0.2):
-                    break
-                time.sleep(0.03)
-    except Exception:
-        pass
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            handle(socket_path, msg, state_dir=state_dir, config_path=config_path)
+    finally:
+        # 仅注销宿主存在标记；单个 MCP 宿主退出不得关闭共享 daemon
+        # （daemon 由空闲超时自行退出，__shutdown_if_idle 仅作显式运维/替换用）。
+        _unregister_host(socket_path, host_id)
     return 0
 
 

@@ -664,6 +664,11 @@ class P3Scheduler(Scheduler):
         changes = h.git_delta(task["baseline"], h.git_snapshot(project), project)
         self._verify_project(task, project, changes)
 
+    def _run_verify(self, task: dict[str, Any], project: Path) -> dict[str, Any]:
+        """释放 task_lock 执行快验，避免阻塞其他任务与同任务的 cancel。"""
+        return self._call_blocking(
+            task, lambda: h.run_verify(project, task.get("verify_command")))
+
     def _verify_project(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
         task["changes"] = changes
         task["p3_stage"] = "reviewing"
@@ -687,7 +692,7 @@ class P3Scheduler(Scheduler):
                             f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
 
         if not changes["files"]:
-            verification = h.run_verify(project, task.get("verify_command"))
+            verification = self._run_verify(task, project)
             task["verification"] = verification
             if task.get("rework_history"):
                 entry = task["rework_history"][-1]
@@ -697,6 +702,8 @@ class P3Scheduler(Scheduler):
                         "exit_code": verification.get("exit_code"),
                     }
             status = verification.get("status")
+            if self._cancel_requested(task):
+                return
             if status not in ("unconfigured", "passed"):
                 self._save(task)
                 verification_pause(verification)
@@ -729,7 +736,7 @@ class P3Scheduler(Scheduler):
             self._pause(task, "evidence_unavailable", "改动包含敏感文件，已暂停快验和审查")
             return
         # 2) 再进行隔离快验
-        verification = h.run_verify(project, task.get("verify_command"))
+        verification = self._run_verify(task, project)
         task["verification"] = verification
         if task.get("rework_history"):
             entry = task["rework_history"][-1]
@@ -738,6 +745,8 @@ class P3Scheduler(Scheduler):
                     "status": verification.get("status"),
                     "exit_code": verification.get("exit_code"),
                 }
+        if self._cancel_requested(task):
+            return
         status = verification.get("status")
         if status == "unconfigured":
             self._save(task)
@@ -794,7 +803,7 @@ class P3Scheduler(Scheduler):
         return "\n".join(parts)
 
     def _run_review_pi(self, project: Path, provider: str, model: str, prompt: str,
-                       forbidden_sessions: set[str]) -> dict[str, Any]:
+                       forbidden_sessions: set[str], task: dict[str, Any] | None = None) -> dict[str, Any]:
         started_at = time.time()
         usage_samples: list[dict[str, Any]] = []
         pending_usage: dict[str, Any] | None = None
@@ -810,6 +819,8 @@ class P3Scheduler(Scheduler):
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
         rpc = PiRpc(args, str(project))
+        if task is not None:
+            self._set_blocker_proc(task["id"], rpc.proc)
         session_id = None
         final_text = ""
         error = None
@@ -893,6 +904,12 @@ class P3Scheduler(Scheduler):
         }
 
     def _run_review_round(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
+        # B2 审查最长 180s：释放 task_lock 执行，同时支持 cancel 停止审查进程
+        self._call_blocking(task, lambda: self._run_review_round_locked(task, project, changes))
+        if self._cancel_requested(task):
+            return
+
+    def _run_review_round_locked(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
         review_skill = h.skill_info(self.cfg.review_skill_path)
         task["review_skill"] = review_skill
         if not (review_skill.get("exists") and review_skill.get("readable") and review_skill.get("sha256")):
@@ -917,7 +934,7 @@ class P3Scheduler(Scheduler):
         except evidence.EvidenceUnavailable as error:
             self._pause(task, "evidence_unavailable", str(error))
             return
-        review = self._run_review_pi(project, str(review_provider), str(review_model), prompt, forbidden)
+        review = self._run_review_pi(project, str(review_provider), str(review_model), prompt, forbidden, task=task)
         self._add_role_duration(task, "B2", float(review.get("duration_sec") or 0.0))
         samples = review.get("usage_samples") or []
         if samples:
@@ -929,6 +946,8 @@ class P3Scheduler(Scheduler):
                     self._add_role_usage(task, "B2", sample)
         else:
             self._mark_role_usage_unknown(task, "B2")
+        if self._cancel_requested(task):
+            return
         if review.get("skill_invalid"):
             self._save(task)
             self._pause(task, "review_skill_missing", "oil-code-review Skill 缺失或不可读，未启动审查")

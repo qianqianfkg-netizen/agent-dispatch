@@ -2,13 +2,15 @@
 """P5 tests: Pi-only executor, cross-host takeover via shared daemon, queued writer/restart, stats."""
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
 
-from test_p2_scheduler import McpClient, P2TestBase
+from test_p2_scheduler import MCP_SERVER, PY, McpClient, P2TestBase
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src" / "agent_dispatch") not in sys.path:
@@ -16,6 +18,11 @@ if str(ROOT / "src" / "agent_dispatch") not in sys.path:
 
 
 class P5TestBase(P2TestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        # 默认短空闲退出，避免测试遗留 daemon 进程；需要长空闲的用例会自行覆盖
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "0.5"
+
     def pi_starts(self) -> list[dict]:
         return self.fake_starts()
 
@@ -24,6 +31,28 @@ class P5TestBase(P2TestBase):
         target = self.project / "src" / "app.py"
         target.write_text(body, encoding="utf-8")
         return target
+
+    def daemon_ping(self, timeout: float = 0.5) -> dict | None:
+        import daemon as daemon_mod
+        import mcp_server as mcp_mod
+
+        sock = daemon_mod.daemon_socket_path(self.state_dir)
+        return mcp_mod._ping_response(sock, timeout)
+
+    def shutdown_daemon(self) -> None:
+        import daemon as daemon_mod
+        import mcp_server as mcp_mod
+
+        sock = daemon_mod.daemon_socket_path(self.state_dir)
+        try:
+            mcp_mod._send_daemon_request(sock, "__shutdown_if_idle", {}, 2.0)
+        except Exception:
+            return
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self.daemon_ping(0.2) is None:
+                return
+            time.sleep(0.05)
 
 
 class P5StatsUnitTests(unittest.TestCase):
@@ -356,6 +385,215 @@ class P5Tests(P5TestBase):
             self.assertEqual(cancelled.get("write_lock"), None)
         finally:
             client.close()
+
+    def test_daemon_auto_reconnects_after_idle_exit(self) -> None:
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "0.3"
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "ask_question"}},
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "空闲退出前的提问任务", "acceptance": ["回答后完成"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["status"], "waiting_question", snap)
+            first = self.daemon_ping()
+            self.assertTrue(first and first.get("ok"), first)
+            self.assertEqual(first.get("config_fingerprint") is not None, True, first)
+            pid_before = first["pid"]
+            cancelled = client.call({"action": "cancel", "task_id": tid})
+            self.assertEqual(cancelled["status"], "cancelled", cancelled)
+            # 无存活 Pi 进程后，daemon 应在短 idle 超时后自行退出
+            # 注意：用 socket 文件是否存在判断，不要用 ping 轮询（ping 会刷新 last_activity）
+            import daemon as daemon_mod
+
+            sock = daemon_mod.daemon_socket_path(self.state_dir)
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if not sock.exists():
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("daemon 未在 AGENT_DISPATCH_DAEMON_IDLE_SEC 超时后退出")
+            self.assertIsNone(self.daemon_ping(0.2), "daemon socket 应已随进程退出而不可连接")
+            # 1) get 自动重新拉起 daemon 并返回原任务状态
+            got = client.call({"action": "get", "task_id": tid})
+            self.assertEqual(got["status"], "cancelled", got)
+            second = self.daemon_ping()
+            self.assertTrue(second and second.get("ok"), second)
+            self.assertNotEqual(second["pid"], pid_before, "应由新拉起的 daemon 进程提供服务")
+            # 2) dispatch 也自动重连并完成新任务
+            self.set_scenario({
+                "write_file": "write-target.txt",
+                "providers": {"workbuddy-global": {"behavior": "success", "final_text": "RECONNECTED"}},
+                "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+            })
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "重连后新建任务", "acceptance": ["write-target.txt"],
+                "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["result"], "RECONNECTED")
+            self.assertTrue((self.project / "write-target.txt").exists())
+        finally:
+            client.close()
+
+    def test_host_a_exit_does_not_stop_shared_daemon_for_host_b(self) -> None:
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "30"
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "ask_question"}},
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client_a = McpClient(self.env, self.state_dir, self.config_path)
+        client_b = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "宿主 A 退出后的接管任务", "acceptance": ["回答后完成"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client_a, tid, timeout=15)
+            self.assertEqual(snap["status"], "waiting_question", snap)
+            session_before = snap["session_id"]
+            ping_before = self.daemon_ping()
+            self.assertTrue(ping_before and ping_before.get("ok"), ping_before)
+            pid_before = ping_before["pid"]
+            client_a.close()
+            client_a = None  # type: ignore[assignment]
+            # 宿主 A 退出后共享 daemon 必须继续存活，宿主 B 仍能查询和操作
+            ping_after = self.daemon_ping()
+            self.assertTrue(ping_after and ping_after.get("ok"), "宿主 A 退出不得关闭共享 daemon")
+            self.assertEqual(ping_after["pid"], pid_before, "共享 daemon 不应被重启替代")
+            got = client_b.call({"action": "get", "task_id": tid})
+            self.assertEqual(got["status"], "waiting_question", got)
+            self.assertEqual(got["session_id"], session_before)
+            snap = client_b.call({"action": "reply", "task_id": tid, "answer": "B 方案"})
+            snap = self.wait_until(client_b, tid, timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["result"], "ANSWER:B 方案")
+            self.assertEqual(len(self.fake_starts()), 1, "宿主 B 接管不得重复启动执行器")
+            self.assertEqual(len(self.fake_prompts()), 1, "宿主 B 接管不得重发原任务 prompt")
+        finally:
+            if client_a is not None:
+                client_a.close()
+            client_b.close()
+            self.shutdown_daemon()
+
+    def test_same_state_dir_different_config_is_rejected(self) -> None:
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "30"
+        self.seed_hub("both_available")
+        self.set_scenario({})
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            ping_before = self.daemon_ping()
+            self.assertTrue(ping_before and ping_before.get("ok"), ping_before)
+            pid_before = ping_before["pid"]
+            other_config = self.tmp / "config-other.json"
+            cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+            cfg["session_dir"] = str(self.tmp / "sessions-other")
+            other_config.write_text(json.dumps(cfg), encoding="utf-8")
+            # 第二个宿主使用不同 --config 连接同一 state_dir：必须明确报错退出，而非静默复用
+            proc = subprocess.run(
+                [PY, str(MCP_SERVER), "--state-dir", str(self.state_dir), "--config", str(other_config)],
+                input="", capture_output=True, text=True, env=self.env, timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"不同配置同 state_dir 必须拒绝: stdout={proc.stdout}")
+            self.assertIn("不同配置", proc.stderr)
+            self.assertIn("不静默复用", proc.stderr)
+            ping_after = self.daemon_ping()
+            self.assertTrue(ping_after and ping_after.get("ok"), ping_after)
+            self.assertEqual(ping_after["pid"], pid_before, "配置冲突不得替换或重启原 daemon")
+            self.assertEqual(ping_after.get("config_fingerprint"), ping_before.get("config_fingerprint"))
+        finally:
+            client.close()
+            self.shutdown_daemon()
+
+    def test_task_a_long_verify_does_not_block_task_b_get(self) -> None:
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "2"
+        self.seed_hub("both_available")
+        self.set_scenario({})
+        client_b = McpClient(self.env, self.state_dir, self.config_path)
+        client_a = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            task_b = client_b.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "立即失败的任务 B", "acceptance": ["x"],
+                "task_type": "general", "model": "deepseek-v4.1-flash", "executor": "dsh",
+            })
+            self.assertEqual(task_b["status"], "failed", task_b)
+            task_b_id = task_b["task_id"]
+            self.make_pi_project()
+            self.set_scenario({
+                "p3_b1_steps": [{
+                    "write_files": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+                    "final_text": "FIXED",
+                }],
+                "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+            })
+            holder: dict = {}
+
+            def drive_a() -> None:
+                snap = client_a.call({
+                    "action": "dispatch", "project": str(self.project),
+                    "user_request": "长阻塞验证任务 A", "acceptance": ["src/app.py 返回 a+b"],
+                    "task_type": "general", "model": "deepseek-v4.1-flash",
+                    "verify_command": "sleep 3", "allowed_scope": ["src/app.py"],
+                })
+                holder["task_id"] = snap["task_id"]
+                holder["snap"] = self.wait_until(client_a, snap["task_id"], timeout=25)
+
+            worker = threading.Thread(target=drive_a, daemon=True)
+            worker.start()
+            deadline = time.time() + 15
+            while time.time() < deadline and "task_id" not in holder:
+                time.sleep(0.02)
+            self.assertIn("task_id", holder, "任务 A 未成功派发")
+            task_a_id = holder["task_id"]
+            task_a_path = self.state_dir / f"{task_a_id}.json"
+            in_verify = False
+            cur: dict = {}
+            while time.time() < deadline:
+                try:
+                    cur = json.loads(task_a_path.read_text(encoding="utf-8"))
+                except Exception:
+                    cur = {}
+                if cur.get("status") == "reviewing" and cur.get("verification") is None:
+                    in_verify = True
+                    break
+                time.sleep(0.03)
+            self.assertTrue(in_verify, f"任务 A 未进入长阻塞验证阶段: {cur}")
+            # 任务 A 在隔离验证（sleep 3）期间，任务 B 的 get 必须快速返回
+            started = time.monotonic()
+            got_b = client_b.call({"action": "get", "task_id": task_b_id})
+            elapsed_b = time.monotonic() - started
+            self.assertEqual(got_b["status"], "failed", got_b)
+            self.assertLess(elapsed_b, 1.5, f"任务 B 的 get 被任务 A 长阻塞（{elapsed_b:.2f}s）")
+            still = json.loads(task_a_path.read_text(encoding="utf-8"))
+            self.assertEqual(still.get("status"), "reviewing")
+            self.assertIsNone(still.get("verification"), "任务 A 应仍在验证中，证明与 B 的 get 重叠")
+            # 同时 cancel 任务 A 也能及时生效（不被长阻塞卡住）
+            started = time.monotonic()
+            cancelled = client_b.call({"action": "cancel", "task_id": task_a_id})
+            elapsed_cancel = time.monotonic() - started
+            self.assertEqual(cancelled["status"], "cancelled", cancelled)
+            self.assertLess(elapsed_cancel, 1.5, f"cancel 被长阻塞卡住（{elapsed_cancel:.2f}s）")
+            worker.join(15)
+            self.assertFalse(worker.is_alive(), "任务 A 驱动线程未在验证结束后退出")
+            self.assertEqual(holder["snap"].get("status"), "cancelled", holder["snap"])
+        finally:
+            client_a.close()
+            client_b.close()
+            self.shutdown_daemon()
 
 
 if __name__ == "__main__":
