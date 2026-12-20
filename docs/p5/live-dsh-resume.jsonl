@@ -1,0 +1,8 @@
+{"type":"session","sessionId":"session-4a7801e5-675d-4d7e-8079-dcaaf6b6e0df","cwd":"/private/tmp/adp5-dsh-SU9fNO"}
+{"type":"status","phase":"turn_start","turn":2}
+{"type":"status","phase":"step_start","turn":2,"step":1}
+{"type":"thinking","text":"The user wants me to reply with exactly the token from the previous message: ADP5_DSH_OK. Nothing else."}
+{"type":"text","text":"ADP5_DSH_OK"}
+{"type":"status","phase":"step_end","turn":2,"step":1,"usage":{"inputTokens":170,"outputTokens":33,"cacheReadTokens":7680,"cacheWriteTokens":0,"totalTokens":7883}}
+{"type":"status","phase":"turn_end","turn":2,"reason":{"kind":"completed"}}
+{"type":"final","sessionId":"session-4a7801e5-675d-4d7e-8079-dcaaf6b6e0df","reason":{"kind":"completed"},"text":"ADP5_DSH_OK"}

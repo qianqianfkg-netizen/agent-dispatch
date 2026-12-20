@@ -795,12 +795,16 @@ class P3Scheduler(Scheduler):
 
     def _run_review_pi(self, project: Path, provider: str, model: str, prompt: str,
                        forbidden_sessions: set[str]) -> dict[str, Any]:
+        started_at = time.time()
+        usage_samples: list[dict[str, Any]] = []
+        pending_usage: dict[str, Any] | None = None
         skill = self.cfg.review_skill_path
         skill_now = h.skill_info(skill)
         if not (skill_now.get("exists") and skill_now.get("readable") and skill_now.get("sha256")):
             return {"session_id": None, "final_text": "", "error": "oil-code-review Skill 缺失或不可读",
                     "actual_provider": None, "actual_model": None, "settled": False, "aborted": False,
-                    "prompt_sent": False, "session_invalid": False, "skill_invalid": True}
+                    "prompt_sent": False, "session_invalid": False, "skill_invalid": True,
+                    "duration_sec": 0.0, "usage_samples": []}
         args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", model,
                 "--tools", "read,grep,find,ls", "--no-mcp", "--skill", skill]
         if self.cfg.session_dir:
@@ -839,7 +843,11 @@ class P3Scheduler(Scheduler):
                 recs, cursor = rpc.snapshot(cursor)
                 for rec in recs:
                     rtype = rec.get("type")
-                    if rtype == "message_end":
+                    if rtype == "message_update":
+                        usage = rec.get("usage")
+                        if isinstance(usage, dict):
+                            pending_usage = usage
+                    elif rtype == "message_end":
                         msg = rec.get("message") or {}
                         if msg.get("role") == "assistant":
                             actual_provider = msg.get("provider") or actual_provider
@@ -849,6 +857,12 @@ class P3Scheduler(Scheduler):
                                 final_text = "".join(parts)
                             if msg.get("stopReason") == "error":
                                 error = msg.get("errorMessage") or "assistant error"
+                            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else rec.get("usage")
+                            if not isinstance(usage, dict):
+                                usage = pending_usage
+                            if isinstance(usage, dict):
+                                usage_samples.append(usage)
+                            pending_usage = None
                     elif rtype == "agent_settled":
                         settled = True
                         aborted = bool(rec.get("aborted"))
@@ -864,10 +878,14 @@ class P3Scheduler(Scheduler):
                 time.sleep(0.15)
         finally:
             rpc.close()
+        if pending_usage is not None:
+            usage_samples.append(pending_usage)
         return {
             "session_id": session_id, "final_text": final_text, "error": error,
             "actual_provider": actual_provider, "actual_model": actual_model,
             "settled": settled, "aborted": aborted, "prompt_sent": prompt_sent, "session_invalid": False,
+            "duration_sec": round(max(0.0, time.time() - started_at), 3),
+            "usage_samples": usage_samples,
         }
 
     def _run_review_round(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
@@ -876,11 +894,25 @@ class P3Scheduler(Scheduler):
         if not (review_skill.get("exists") and review_skill.get("readable") and review_skill.get("sha256")):
             self._pause(task, "review_skill_missing", "oil-code-review Skill 缺失或不可读，未启动审查")
             return
-        provider = task.get("current_provider") or task.get("actual_provider")
-        model = task.get("current_model") or task.get("actual_model")
-        if not provider or not model:
+        b1_provider = task.get("current_provider") or task.get("actual_provider")
+        b1_model = task.get("current_model") or task.get("actual_model")
+        if not b1_provider or not b1_model:
             self._pause(task, "review_interrupted", "缺少可用的 Provider/模型，无法启动独立审查")
             return
+        review_provider = b1_provider
+        review_model = b1_model
+        if task.get("executor") == "dsh":
+            # DSH 的 provider/model 路由不用于 Pi 审查执行器；独立审查固定用配置的 Pi 审查路由
+            review_provider = self.cfg.review_provider
+            review_model = self.cfg.review_model
+            if review_model not in self.cfg.routes or not self.cfg.routes.get(review_model):
+                self._pause(task, "review_interrupted",
+                            f"DSH 任务的独立审查缺少可用 Pi 路由（review_model={review_model!r}）")
+                return
+            if review_provider != review_model and review_provider not in [p for p, _ in self.cfg.routes.get(review_model, [])]:
+                allowed = [p for p, _ in self.cfg.routes.get(review_model, [])]
+                if allowed:
+                    review_provider = allowed[0]
         previous_issues = task.get("current_review_issues")
         before = h.git_snapshot(project)
         b1_session = task.get("session_id")
@@ -893,7 +925,14 @@ class P3Scheduler(Scheduler):
         except evidence.EvidenceUnavailable as error:
             self._pause(task, "evidence_unavailable", str(error))
             return
-        review = self._run_review_pi(project, str(provider), str(model), prompt, forbidden)
+        review = self._run_review_pi(project, str(review_provider), str(review_model), prompt, forbidden)
+        self._add_role_duration(task, "B2", float(review.get("duration_sec") or 0.0))
+        samples = review.get("usage_samples") or []
+        if samples:
+            for sample in samples:
+                self._add_role_usage(task, "B2", sample)
+        else:
+            self._mark_role_usage_unknown(task, "B2")
         if review.get("skill_invalid"):
             self._save(task)
             self._pause(task, "review_skill_missing", "oil-code-review Skill 缺失或不可读，未启动审查")
@@ -929,7 +968,7 @@ class P3Scheduler(Scheduler):
             self._save(task)
             self._pause(task, "review_interrupted", str(record["error"]))
             return
-        if review.get("actual_provider") != provider or review.get("actual_model") != model:
+        if review.get("actual_provider") != review_provider or review.get("actual_model") != review_model:
             record["verdict"] = "MODEL_MISMATCH"
             self._save(task)
             self._pause(task, "review_interrupted", "审查会话实际 Provider/模型与要求不一致")
@@ -984,7 +1023,7 @@ class P3Scheduler(Scheduler):
             self._pause(task, "review_no_progress",
                         f"同一问题连续两轮无新证据/无进展（已返工 {task.get('rework_rounds', 0)} 轮）")
             return
-        self._start_rework(task, str(provider), str(model), issues, changes, task.get("verification") or {})
+        self._start_rework(task, str(b1_provider), str(b1_model), issues, changes, task.get("verification") or {})
 
     def _start_rework(self, task: dict[str, Any], provider: str, model: str, issues: str,
                       changes: dict[str, Any], verification: dict[str, Any]) -> None:

@@ -1,0 +1,140 @@
+{
+  "id": "p2-241a56ab",
+  "status": "completed",
+  "project": "/private/tmp/adp5-live-project",
+  "model": "deepseek-flash",
+  "executor": "dsh",
+  "current_provider": "deepseek-official",
+  "current_model": "deepseek-flash",
+  "actual_provider": "deepseek-official",
+  "actual_model": "deepseek-flash",
+  "session_id": "session-497c59f9-bc5c-49fa-8395-c4edf6a9dd63",
+  "result": "ADP5_DSH_LIVE_OK",
+  "error": null,
+  "question": null,
+  "decision": null,
+  "switch_trail": [],
+  "last_successful_operation": null,
+  "current_step": "completed",
+  "stats": {
+    "accepted_at": 1797769463.517,
+    "actual_started_at": 1797769463.547,
+    "completed_at": 1797769466.351,
+    "durations": {
+      "accept_to_start_sec": 0.03,
+      "model_wait_sec": 2.673,
+      "switch_sec": 0.0,
+      "development_sec": 2.76,
+      "review_sec": null,
+      "total_sec": 2.834
+    },
+    "switches": [],
+    "roles": {
+      "A": {
+        "tokens": null,
+        "cost": null,
+        "tokens_status": "unknown",
+        "cost_status": "unknown",
+        "duration_sec": null
+      },
+      "B1": {
+        "tokens": {
+          "input": 2078,
+          "output": 307,
+          "total": 8145,
+          "cacheRead": 5760,
+          "cacheWrite": 0
+        },
+        "cost": null,
+        "tokens_status": "known",
+        "cost_status": "unknown",
+        "duration_sec": 2.76
+      },
+      "B2": {
+        "tokens": null,
+        "cost": null,
+        "tokens_status": "unknown",
+        "cost_status": "unknown",
+        "duration_sec": null
+      }
+    }
+  },
+  "dsh_provider": "deepseek-official",
+  "dsh_model": "deepseek-flash",
+  "acceptance": [
+    "返回 ADP5_DSH_LIVE_OK"
+  ],
+  "user_request": "Reply with exactly this token and nothing else: ADP5_DSH_LIVE_OK",
+  "task_type": "general",
+  "allowed_scope": "项目目录内",
+  "created_at": 1797769463.517,
+  "updated_at": 1797769466.351,
+  "task_id": "p2-241a56ab",
+  "progress": {
+    "status": "completed",
+    "waited_sec": 2.83,
+    "quiet_sec": 0.07,
+    "classification": "completed",
+    "can_continue": false,
+    "should_stop": false,
+    "last_activity": "任务已结束"
+  },
+  "final_brief": {
+    "task_id": "p2-241a56ab",
+    "status": "completed",
+    "task_type": "general",
+    "provider": "deepseek-official",
+    "model": "deepseek-flash",
+    "session_id": "session-497c59f9-bc5c-49fa-8395-c4edf6a9dd63",
+    "changes": {
+      "added": [],
+      "modified": [],
+      "deleted": []
+    },
+    "verification": {
+      "command": "true",
+      "exit_code": 0
+    },
+    "review": {
+      "rounds": 1,
+      "final_verdict": "NO_CODE_CHANGES",
+      "rework_rounds": 0
+    },
+    "notes": "风险提示: 独立审查基于当前改动列表与验证证据；业务目标外风险未覆盖。"
+  },
+  "changes": {
+    "head_before": null,
+    "head_after": null,
+    "added": [],
+    "modified": [],
+    "deleted": [],
+    "files": [],
+    "contentHashes": {},
+    "committed_diff": ""
+  },
+  "verification": {
+    "command": "true",
+    "status": "passed",
+    "ran": true,
+    "exit_code": 0,
+    "output": "",
+    "duration_sec": 0.01,
+    "isolated": true,
+    "sandboxed": true
+  },
+  "review_history": [
+    {
+      "round": 0,
+      "verdict": "SKIPPED_NO_CODE_CHANGES",
+      "issues": "",
+      "session_id": null,
+      "worktree_unchanged": true,
+      "changes_fp": "44136fa355b3678a"
+    }
+  ],
+  "rework_history": [],
+  "skills_loaded": [],
+  "review_verdict": "NO_CODE_CHANGES",
+  "rework_rounds": 0,
+  "scope_approved_files": []
+}

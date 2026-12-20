@@ -62,6 +62,13 @@ class SchedulerConfig:
     review_skill_path: str = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
     approval_ttl_sec: float = 300.0
     stall_after_sec: float = 300.0
+    dsh_bin: str = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+    dsh_provider: str = "deepseek-official"
+    dsh_models: list[str] = field(default_factory=lambda: ["deepseek-flash"])
+    dsh_default_model: str = "deepseek-flash"
+    dsh_profile: str = "headless"
+    review_provider: str = "workbuddy-global"
+    review_model: str = "deepseek-v4.1-flash"
     routes: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_ROUTES))
     paid_fallbacks: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PAID_FALLBACKS))
 
@@ -71,13 +78,17 @@ class SchedulerConfig:
         if config_path:
             data = json.loads(Path(config_path).read_text(encoding="utf-8"))
             for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model",
-                        "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec"):
+                        "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec",
+                        "dsh_bin", "dsh_provider", "dsh_default_model", "dsh_profile",
+                        "review_provider", "review_model"):
                 if key in data and data[key] is not None:
                     setattr(cfg, key, data[key])
             if "routes" in data:
                 cfg.routes = data["routes"]
             if "paid_fallbacks" in data:
                 cfg.paid_fallbacks = data["paid_fallbacks"]
+            if "dsh_models" in data:
+                cfg.dsh_models = [str(x) for x in (data["dsh_models"] or [])]
         return cfg
 
 
@@ -144,6 +155,210 @@ class PiRpc:
                 pass
 
 
+class DshRpc:
+    """One-shot DSH headless process mapped onto the Pi-like record interface."""
+
+    QUESTION_TOOLS = {"ask_user_question", "ask-user-question", "user_question", "question"}
+    APPROVAL_MARKERS = ("approval required", "needs approval", "approval denied", "approval rejected",
+                        "approval unavailable", "需要审批", "审批被拒绝")
+
+    def __init__(self, args: list[str], cwd: str, env: dict[str, str] | None,
+                 prompt: str, provider: str, model: str, expected_session: str | None):
+        self.provider = provider
+        self.model = model
+        self.expected_session = expected_session
+        self.session_id: str | None = None
+        self.unsupported_reason: str | None = None
+        self.error_text: str | None = None
+        self.final_seen = False
+        self.supports_abort = False
+        self.records: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        self.tool_names: dict[str, str] = {}
+        self.usage_complete = True
+        self.stderr_tail = ""
+        self.proc = subprocess.Popen(
+            args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, env=env,
+        )
+        assert self.proc.stdin is not None
+        try:
+            self.proc.stdin.write(prompt.encode("utf-8"))
+            self.proc.stdin.flush()
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        threading.Thread(target=self._stdout_reader, daemon=True).start()
+        threading.Thread(target=self._stderr_reader, daemon=True).start()
+
+    def _append(self, obj: dict[str, Any]) -> None:
+        obj["_received_at"] = time.monotonic()
+        with self.lock:
+            self.records.append(obj)
+
+    def _kill(self) -> None:
+        try:
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+    def _stdout_reader(self) -> None:
+        assert self.proc.stdout is not None
+        for raw in iter(self.proc.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                self._map_event(obj)
+        # EOF: if no final/error emitted yet, surface an explicit error
+        if not self.final_seen and self.error_text is None and self.unsupported_reason is None:
+            tail = self.stderr_tail.strip()
+            msg = "DSH 进程退出但未返回 final 完成事件"
+            if tail:
+                msg += f"：{tail[-500:]}"
+            self.error_text = msg
+            self._append({"type": "dsh_error", "message": msg})
+
+    def _stderr_reader(self) -> None:
+        assert self.proc.stderr is not None
+        chunks: list[str] = []
+        total = 0
+        for raw in iter(self.proc.stderr.readline, b""):
+            text = raw.decode("utf-8", "replace")
+            if total < 8192:
+                chunks.append(text)
+                total += len(text)
+        self.stderr_tail = "".join(chunks)[-4000:]
+
+    def _map_event(self, obj: dict[str, Any]) -> None:
+        rtype = obj.get("type")
+        if rtype == "session":
+            sid = obj.get("sessionId") or obj.get("session_id")
+            self.session_id = str(sid) if sid else None
+            rec: dict[str, Any] = {"type": "dsh_session", "session_id": self.session_id}
+            if self.expected_session and self.session_id != self.expected_session:
+                rec["expected"] = self.expected_session
+                rec["mismatch"] = True
+            self._append(rec)
+        elif rtype in ("thinking", "text"):
+            self._append({"type": "dsh_activity", "kind": rtype})
+        elif rtype == "tool_call":
+            call_id = str(obj.get("callId") or "")
+            tool = str(obj.get("tool") or "")
+            self.tool_names[call_id] = tool
+            self._append({"type": "tool_execution_start", "toolCallId": call_id,
+                          "toolName": tool, "args": obj.get("input")})
+            if tool.lower() in self.QUESTION_TOOLS or "ask_user" in tool.lower() or "question" in tool.lower():
+                reason = f"DSH headless 不支持交互提问（工具 {tool} 需要实时回答），不会改用 Pi 或其他模型"
+                self.unsupported_reason = reason
+                self._append({"type": "dsh_unsupported", "message": reason})
+                self._kill()
+        elif rtype == "tool_result":
+            call_id = str(obj.get("callId") or "")
+            tool = self.tool_names.get(call_id, "dsh_tool")
+            status = str(obj.get("status") or "completed")
+            text = str(obj.get("result") or obj.get("error") or "")
+            self._append({"type": "tool_execution_end", "toolCallId": call_id, "toolName": tool,
+                          "result": {"content": [{"type": "text", "text": text}]},
+                          "isError": status == "error"})
+            low = text.lower()
+            if status == "error":
+                if any(marker.lower() in low for marker in self.APPROVAL_MARKERS) or "approval" in low:
+                    reason = f"DSH headless 不支持实时审批响应（--approval-policy never 已拒绝 {tool}：{text[:200]}），不会改用 Pi 或其他模型"
+                    self.unsupported_reason = reason
+                    self._append({"type": "dsh_unsupported", "message": reason})
+                    self._kill()
+        elif rtype == "error":
+            msg = str(obj.get("message") or obj.get("error") or "DSH 返回错误事件")
+            self.error_text = msg
+            low = msg.lower()
+            if any(marker.lower() in low for marker in self.APPROVAL_MARKERS) or "approval" in low:
+                msg = f"DSH headless 不支持实时审批响应：{msg}；不会改用 Pi 或其他模型"
+                self.unsupported_reason = msg
+                self.error_text = msg
+            self._append({"type": "dsh_error", "message": msg})
+            self._kill()
+        elif rtype == "status":
+            phase = obj.get("phase")
+            if phase == "step_end":
+                usage = obj.get("usage")
+                if isinstance(usage, dict):
+                    self._append({"type": "usage", "usage": usage})
+                else:
+                    self.usage_complete = False
+                    self._append({"type": "usage_missing"})
+            self._append({"type": "dsh_activity", "kind": f"status:{phase}"})
+        elif rtype == "final":
+            self.final_seen = True
+            sid = obj.get("sessionId") or obj.get("session_id")
+            if sid:
+                self.session_id = str(sid)
+            text = str(obj.get("text") or "")
+            reason = obj.get("reason")
+            error = None
+            if self.unsupported_reason:
+                error = self.unsupported_reason
+            elif self.error_text:
+                error = self.error_text
+            elif self.expected_session and self.session_id != self.expected_session:
+                error = f"DSH 续接会话身份不一致（期望 {self.expected_session}，实际 {self.session_id}）"
+            elif not isinstance(reason, dict) or reason.get("kind") != "completed":
+                if isinstance(reason, dict):
+                    error = str(reason.get("message") or reason.get("kind") or "DSH final reason 不是 completed")
+                else:
+                    error = "DSH 未返回 completed 终态"
+            if error:
+                self._append({"type": "message_end", "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": ""}],
+                    "provider": self.provider, "model": self.model,
+                    "stopReason": "error", "errorMessage": error}})
+            else:
+                self._append({"type": "message_end", "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": text}],
+                    "provider": self.provider, "model": self.model, "stopReason": "stop"}})
+                self._append({"type": "agent_settled", "aborted": False})
+
+    def send(self, obj: dict[str, Any]) -> bool:
+        return False
+
+    def snapshot(self, start: int) -> tuple[list[dict[str, Any]], int]:
+        with self.lock:
+            return list(self.records[start:]), len(self.records)
+
+    def close(self, timeout: float = 5.0) -> None:
+        try:
+            if self.proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                except Exception:
+                    try:
+                        self.proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    self.proc.wait(timeout=timeout)
+                except Exception:
+                    self._kill()
+                    try:
+                        self.proc.wait(timeout=2)
+                    except Exception:
+                        pass
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+
 def _now() -> float:
     return round(time.time(), 3)
 
@@ -197,6 +412,183 @@ class Scheduler:
     def _task_path(self, task_id: str) -> Path:
         return self.cfg.state_dir / f"{task_id}.json"
 
+    @staticmethod
+    def _new_role_stats() -> dict[str, Any]:
+        return {
+            "tokens": None, "cost": None,
+            "tokens_status": "unknown", "cost_status": "unknown",
+            "duration_sec": None,
+            "_in": 0, "_out": 0, "_total": 0, "_cache_read": 0, "_cache_write": 0,
+            "_seen": False, "_missing": False,
+            "_cost": 0.0, "_cost_seen": False, "_cost_missing": False,
+        }
+
+    def _init_stats(self, task: dict[str, Any], accepted_at: float | None = None) -> None:
+        if isinstance(task.get("stats"), dict):
+            return
+        accepted = _now() if accepted_at is None else accepted_at
+        task["stats"] = {
+            "accepted_at": accepted,
+            "actual_started_at": None,
+            "completed_at": None,
+            "durations": {
+                "accept_to_start_sec": None, "model_wait_sec": None,
+                "switch_sec": 0.0, "development_sec": None, "review_sec": None,
+                "total_sec": None,
+            },
+            "switches": [],
+            "roles": {
+                "A": self._new_role_stats(),
+                "B1": self._new_role_stats(),
+                "B2": self._new_role_stats(),
+            },
+        }
+
+    def _ensure_stats(self, task: dict[str, Any]) -> dict[str, Any]:
+        self._init_stats(task, accepted_at=task.get("created_at"))
+        stats = task["stats"]
+        roles = stats.setdefault("roles", {})
+        for role in ("A", "B1", "B2"):
+            if not isinstance(roles.get(role), dict):
+                roles[role] = self._new_role_stats()
+        stats.setdefault("durations", {})
+        stats.setdefault("switches", [])
+        return stats
+
+    @staticmethod
+    def _normalize_usage(usage: Any) -> dict[str, Any] | None:
+        if not isinstance(usage, dict):
+            return None
+        def num(key: str) -> float | None:
+            value = usage.get(key)
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        input_tokens = num("inputTokens") if num("inputTokens") is not None else num("input")
+        output_tokens = num("outputTokens") if num("outputTokens") is not None else num("output")
+        total_tokens = num("totalTokens") if num("totalTokens") is not None else num("total")
+        if input_tokens is None and output_tokens is None and total_tokens is None:
+            return None
+        cache_read = num("cacheReadTokens") if num("cacheReadTokens") is not None else num("cacheRead")
+        cache_write = num("cacheWriteTokens") if num("cacheWriteTokens") is not None else num("cacheWrite")
+        if total_tokens is None and input_tokens is not None and output_tokens is not None:
+            total_tokens = input_tokens + output_tokens
+        cost_value: float | None = None
+        cost = usage.get("cost")
+        if isinstance(cost, dict):
+            total_cost = cost.get("total")
+            if isinstance(total_cost, (int, float)) and not isinstance(total_cost, bool):
+                cost_value = float(total_cost)
+        elif isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            cost_value = float(cost)
+        return {
+            "input": input_tokens, "output": output_tokens, "total": total_tokens,
+            "cacheRead": cache_read, "cacheWrite": cache_write, "cost": cost_value,
+        }
+
+    def _refresh_role_stats(self, role: dict[str, Any]) -> None:
+        if role.get("_missing") or not role.get("_seen"):
+            role["tokens"] = None
+            role["tokens_status"] = "unknown"
+        else:
+            role["tokens"] = {
+                "input": int(role.get("_in", 0)), "output": int(role.get("_out", 0)),
+                "total": int(role.get("_total", 0)),
+                "cacheRead": int(role.get("_cache_read", 0)), "cacheWrite": int(role.get("_cache_write", 0)),
+            }
+            role["tokens_status"] = "known"
+        if role.get("_missing") or role.get("_cost_missing") or not role.get("_cost_seen"):
+            role["cost"] = None
+            role["cost_status"] = "unknown"
+        else:
+            role["cost"] = round(float(role.get("_cost", 0.0)), 8)
+            role["cost_status"] = "known"
+
+    def _add_role_usage(self, task: dict[str, Any], role_name: str, usage: Any) -> None:
+        stats = self._ensure_stats(task)
+        role = stats["roles"].setdefault(role_name, self._new_role_stats())
+        normalized = self._normalize_usage(usage)
+        if normalized is None:
+            role["_missing"] = True
+            role["_cost_missing"] = True
+            self._refresh_role_stats(role)
+            return
+        if normalized.get("input") is None or normalized.get("output") is None or normalized.get("total") is None:
+            role["_missing"] = True
+        else:
+            role["_in"] = int(role.get("_in", 0)) + int(normalized["input"])
+            role["_out"] = int(role.get("_out", 0)) + int(normalized["output"])
+            role["_total"] = int(role.get("_total", 0)) + int(normalized["total"])
+            role["_cache_read"] = int(role.get("_cache_read", 0)) + int(normalized.get("cacheRead") or 0)
+            role["_cache_write"] = int(role.get("_cache_write", 0)) + int(normalized.get("cacheWrite") or 0)
+            role["_seen"] = True
+        if normalized.get("cost") is None:
+            role["_cost_missing"] = True
+        else:
+            role["_cost"] = float(role.get("_cost", 0.0)) + float(normalized["cost"])
+            role["_cost_seen"] = True
+        self._refresh_role_stats(role)
+
+    def _mark_role_usage_unknown(self, task: dict[str, Any], role_name: str) -> None:
+        stats = self._ensure_stats(task)
+        role = stats["roles"].setdefault(role_name, self._new_role_stats())
+        role["_missing"] = True
+        role["_cost_missing"] = True
+        self._refresh_role_stats(role)
+
+    def _add_role_duration(self, task: dict[str, Any], role_name: str, seconds: float) -> None:
+        stats = self._ensure_stats(task)
+        duration = max(0.0, float(seconds))
+        role = stats["roles"].setdefault(role_name, self._new_role_stats())
+        current = role.get("duration_sec")
+        role["duration_sec"] = round((float(current) if isinstance(current, (int, float)) else 0.0) + duration, 3)
+        key = "development_sec" if role_name == "B1" else ("review_sec" if role_name == "B2" else "a_sec")
+        durations = stats["durations"]
+        cur = durations.get(key)
+        durations[key] = round((float(cur) if isinstance(cur, (int, float)) else 0.0) + duration, 3)
+
+    def _mark_actual_start(self, task: dict[str, Any]) -> None:
+        stats = self._ensure_stats(task)
+        if stats.get("actual_started_at") is None:
+            stats["actual_started_at"] = _now()
+            accepted = stats.get("accepted_at") or task.get("created_at") or time.time()
+            stats["durations"]["accept_to_start_sec"] = round(max(0.0, time.time() - float(accepted)), 3)
+
+    def _record_model_wait(self, task: dict[str, Any], rt: dict[str, Any], received_monotonic: float | None) -> None:
+        if rt.get("first_model_event_monotonic") is not None:
+            return
+        prompt_monotonic = rt.get("prompt_sent_monotonic")
+        if prompt_monotonic is None:
+            return
+        value = received_monotonic if isinstance(received_monotonic, (int, float)) else time.monotonic()
+        wait = max(0.0, float(value) - float(prompt_monotonic))
+        rt["first_model_event_monotonic"] = float(value)
+        stats = self._ensure_stats(task)
+        current = stats["durations"].get("model_wait_sec")
+        stats["durations"]["model_wait_sec"] = round(
+            (float(current) if isinstance(current, (int, float)) else 0.0) + wait, 3)
+
+    def _record_switch_stats(self, task: dict[str, Any], prev_provider: Any, new_provider: Any,
+                             model: Any, reason: str, started_at: float) -> None:
+        stats = self._ensure_stats(task)
+        elapsed = max(0.0, time.time() - started_at)
+        cur = stats["durations"].get("switch_sec")
+        stats["durations"]["switch_sec"] = round((float(cur) if isinstance(cur, (int, float)) else 0.0) + elapsed, 3)
+        stats["switches"].append({
+            "from_provider": prev_provider, "to_provider": new_provider, "model": model,
+            "reason": reason, "at": _now(), "duration_sec": round(elapsed, 3),
+        })
+
+    def _finalize_run_stats(self, task: dict[str, Any], rt: dict[str, Any]) -> None:
+        if rt.get("stats_finalized"):
+            return
+        rt["stats_finalized"] = True
+        role_name = str(rt.get("stats_role") or "B1")
+        started = rt.get("process_started_at")
+        if isinstance(started, (int, float)):
+            self._add_role_duration(task, role_name, max(0.0, time.time() - float(started)))
+        if rt.get("pending_usage") is not None:
+            self._add_role_usage(task, role_name, rt.get("pending_usage"))
+            rt["pending_usage"] = None
+
     @contextmanager
     def _task_guard(self, task_id: str):
         """跨进程任务级互斥锁（同进程可重入）。"""
@@ -238,6 +630,11 @@ class Scheduler:
     def _save(self, task: dict[str, Any]) -> bool:
         with self._watch_lock:
             with self._task_guard(task["id"]):
+                stats = self._ensure_stats(task)
+                if task.get("status") in ("completed", "failed", "cancelled") and stats.get("completed_at") is None:
+                    stats["completed_at"] = _now()
+                    accepted = stats.get("accepted_at") or task.get("created_at") or time.time()
+                    stats["durations"]["total_sec"] = round(max(0.0, time.time() - float(accepted)), 3)
                 # 其他进程已取消：禁止旧进程覆盖 cancelled 状态
                 disk = self._load_disk(task["id"])
                 if disk is not None and disk.get("status") == "cancelled" and task.get("status") != "cancelled":
@@ -281,12 +678,21 @@ class Scheduler:
             "id", "status", "project", "model", "executor", "current_provider", "current_model",
             "actual_provider", "actual_model", "session_id", "result", "error", "question",
             "decision", "switch_trail", "last_successful_operation", "current_step",
-            "question_answer", "last_question_answer", "question_send_failed",
+            "question_answer", "last_question_answer", "question_send_failed", "stats", "executor", "dsh_provider", "dsh_model",
             "acceptance", "user_request", "task_type", "allowed_scope", "created_at", "updated_at",
         )
         snap = {key: task.get(key) for key in fields if key in task}
         snap["task_id"] = task["id"]
         snap["progress"] = self._progress_of(task)
+        if isinstance(task.get("stats"), dict):
+            stats_copy = copy.deepcopy(task["stats"])
+            roles = stats_copy.get("roles")
+            if isinstance(roles, dict):
+                for role in roles.values():
+                    if isinstance(role, dict):
+                        for key in [k for k in role if str(k).startswith("_")]:
+                            role.pop(key, None)
+            snap["stats"] = stats_copy
         for key in ("pending_approval", "approval_history", "failure_history"):
             if key in task:
                 snap[key] = task[key]
@@ -637,6 +1043,10 @@ class Scheduler:
             return {**base, "classification": "waiting_user", "can_continue": True, "should_stop": False,
                     "last_activity": "等待用户回答 Pi 的提问"}
         if status == "blocked_needs_decision":
+            decision = task.get("decision") or {}
+            if decision.get("reason") == "repo_locked":
+                return {**base, "classification": "queued", "can_continue": True, "should_stop": False,
+                        "last_activity": "仓库写入锁被占用，任务排队等待"}
             return {**base, "classification": "waiting_user", "can_continue": True, "should_stop": False,
                     "last_activity": "等待 A 决策或审批"}
         if status == "running":
@@ -715,6 +1125,134 @@ class Scheduler:
         with self._watch_lock:
             self._start_pi_locked(task, provider, exact_model, prompt, resume)
 
+    def _write_dsh_patch(self, task: dict[str, Any], provider: str, model: str) -> Path:
+        workdir = task.get("executor_workdir")
+        if workdir:
+            workroot = Path(workdir).resolve().parent
+        else:
+            workroot = self.cfg.state_dir / "dsh" / task["id"]
+        workroot.mkdir(parents=True, exist_ok=True)
+        patch = workroot / "dsh-model.yml"
+        content = (
+            "- id: agent-default-model\n"
+            "  config:\n"
+            f"    provider: {provider}\n"
+            f"    model: {model}\n"
+        )
+        patch.write_text(content, encoding="utf-8")
+        try:
+            os.chmod(patch, 0o600)
+        except OSError:
+            pass
+        return patch
+
+    def _start_dsh_locked(self, task: dict[str, Any], provider: str, exact_model: str,
+                          prompt: str, resume: bool, extra_args: list[str]) -> None:
+        if extra_args:
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = (f"DSH 执行器不支持 Pi 扩展参数/选项 {extra_args}（例如 --skill）；"
+                             "不会静默改用 Pi 或其他模型")
+            self._save(task)
+            return
+        if task.get("dsh_provider") not in (None, provider) or task.get("dsh_model") not in (None, exact_model):
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = "DSH 模型/Provider 与派活要求不一致，已停止（不静默换模型）"
+            self._save(task)
+            return
+        dsh_provider = str(task.get("dsh_provider") or self.cfg.dsh_provider)
+        dsh_model = str(task.get("dsh_model") or exact_model)
+        if dsh_model not in self.cfg.dsh_models or dsh_provider != self.cfg.dsh_provider or exact_model != task.get("model"):
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = (f"DSH 不支持该模型/Provider 组合（model={task.get('model')!r}, "
+                             f"provider={dsh_provider!r}）；不会改用 Pi 或其他模型")
+            self._save(task)
+            return
+        expected_session = task.get("session_id") if resume else None
+        if resume and not expected_session:
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = "无法续接：缺少原 DSH 会话号，不静默新开会话"
+            self._save(task)
+            return
+        lock_error = self._acquire_write_lock(task)
+        if lock_error is not None:
+            task["status"] = "blocked_needs_decision"
+            task["current_step"] = "blocked_needs_decision"
+            task["decision"] = {"reason": "repo_locked", "detail": lock_error, "locked": False, "skipped": [],
+                                "options": [{"id": "stop_task", "label": "停止并交 A 处理"}]}
+            self._save(task)
+            return
+        patch = self._write_dsh_patch(task, dsh_provider, dsh_model)
+        args = [self.cfg.dsh_bin, "--patch", str(patch), "--profile", self.cfg.dsh_profile,
+                "--json", "--permission-mode", "workspace-write", "--approval-policy", "never"]
+        if expected_session:
+            args.extend(["--session-id", expected_session])
+        args.append("-")
+        workdir = task.get("executor_workdir") or task["project"]
+        task["current_provider"] = provider
+        task["current_model"] = exact_model
+        task["current_step"] = "running"
+        task["status"] = "running"
+        task["question"] = None
+        task["error"] = None
+        self._mark_actual_start(task)
+        self._save(task)
+        try:
+            rpc = DshRpc(args, str(Path(workdir)), self._pi_env(task), prompt,
+                         provider, exact_model, expected_session)
+        except Exception as exc:  # noqa: BLE001
+            self._release_write_lock(task)
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = f"DSH 执行器无法启动：{exc}"
+            self._save(task)
+            return
+        task["executor_pid"] = rpc.proc.pid
+        self._update_lock_file(task)
+        self._rpcs[task["id"]] = rpc
+        started_at = time.time()
+        self._runtime[task["id"]] = {
+            "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
+            "model_mismatch": None, "process_exited": False,
+            "session_expected": expected_session, "session_mismatch": None,
+            "last_event_at": started_at, "process_started_at": started_at,
+            "active_tools": {}, "pending_tools": {}, "retrying": False, "abort_for_repeat": False,
+            "stats_role": "B1", "prompt_sent_monotonic": time.monotonic(), "executor": "dsh",
+            "pending_usage": None,
+        }
+        # 等待 DSH 返回 opening session（或进程提前失败），不发送任何 prompt 命令
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if rpc.session_id or rpc.error_text or rpc.unsupported_reason or rpc.proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        sid = rpc.session_id
+        startup_error: str | None = None
+        if rpc.unsupported_reason:
+            startup_error = rpc.unsupported_reason
+        elif rpc.error_text:
+            startup_error = rpc.error_text
+        elif expected_session and sid and sid != expected_session:
+            startup_error = f"DSH 续接会话身份不一致（期望 {expected_session}，实际 {sid}），不静默新开会话"
+        elif not sid:
+            startup_error = "DSH 启动失败：未返回会话号（进程可能提前退出）"
+        if startup_error is not None:
+            rpc.close(timeout=0.5)
+            self._rpcs.pop(task["id"], None)
+            self._release_write_lock(task)
+            task.pop("executor_pid", None)
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = startup_error
+            self._save(task)
+            return
+        task["session_id"] = sid
+        self._save(task)
+        self._pump(task)
+
     def _start_pi_locked(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
         if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
             return
@@ -729,6 +1267,9 @@ class Scheduler:
             self._save(task)
             return
         extra_args = self._extra_pi_args(task)
+        if task.get("executor") == "dsh":
+            self._start_dsh_locked(task, provider, exact_model, prompt, resume, extra_args)
+            return
         args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *extra_args]
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
@@ -768,7 +1309,10 @@ class Scheduler:
             "session_expected": expected_session, "session_mismatch": None,
             "last_event_at": started_at, "process_started_at": started_at,
             "active_tools": {}, "pending_tools": {}, "retrying": False, "abort_for_repeat": False,
+            "stats_role": "B1", "prompt_sent_monotonic": time.monotonic(), "executor": "pi",
+            "pending_usage": None,
         }
+        self._mark_actual_start(task)
         rpc.send({"id": "state", "type": "get_state"})
         sid, session_error = self._wait_for_pi_session(task, rpc, self._runtime[task["id"]])
         if session_error is not None:
@@ -798,7 +1342,41 @@ class Scheduler:
         failure_sample = None
         for rec in records:
             rtype = rec.get("type")
-            if rtype == "extension_ui_request" and rec.get("method") in ("select", "input", "confirm", "editor"):
+            if rtype in ("message_update", "message_end", "tool_execution_start", "auto_retry_start",
+                         "dsh_activity", "usage"):
+                kind = rec.get("kind")
+                if rtype != "dsh_activity" or kind in ("thinking", "text"):
+                    self._record_model_wait(task, rt, rec.get("_received_at"))
+            if rtype == "dsh_session":
+                sid = rec.get("session_id")
+                expected = rt.get("session_expected")
+                if sid:
+                    if expected and sid != expected:
+                        rt["session_mismatch"] = {"expected": expected, "actual": sid}
+                    else:
+                        task["session_id"] = sid
+                    changed = True
+            elif rtype == "dsh_activity":
+                changed = True
+            elif rtype == "dsh_error":
+                rt["last_error"] = str(rec.get("message") or "DSH 返回错误")
+                changed = True
+            elif rtype == "dsh_unsupported":
+                rt["last_error"] = str(rec.get("message") or "DSH 不支持的交互/审批选项")
+                rt["settled"] = True
+                changed = True
+            elif rtype == "usage":
+                self._add_role_usage(task, str(rt.get("stats_role") or "B1"), rec.get("usage"))
+                changed = True
+            elif rtype == "usage_missing":
+                self._mark_role_usage_unknown(task, str(rt.get("stats_role") or "B1"))
+                changed = True
+            elif rtype == "message_update":
+                usage = rec.get("usage")
+                if isinstance(usage, dict):
+                    rt["pending_usage"] = usage
+                changed = True
+            elif rtype == "extension_ui_request" and rec.get("method") in ("select", "input", "confirm", "editor"):
                 task["question"] = {k: rec.get(k) for k in ("id", "method", "title", "message", "options")}
                 task["question_at"] = _now()
                 task["status"] = "waiting_question"
@@ -837,6 +1415,12 @@ class Scheduler:
                         }
                     if msg.get("stopReason") == "error":
                         rt["last_error"] = msg.get("errorMessage") or "assistant error"
+                    usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else rec.get("usage")
+                    if not isinstance(usage, dict):
+                        usage = rt.get("pending_usage")
+                    if isinstance(usage, dict):
+                        self._add_role_usage(task, str(rt.get("stats_role") or "B1"), usage)
+                    rt["pending_usage"] = None
                     changed = True
             elif rtype == "tool_execution_start":
                 tool_id = str(rec.get("toolCallId") or "")
@@ -966,6 +1550,8 @@ class Scheduler:
 
     def _finish_failure(self, task: dict[str, Any], kind: str) -> None:
         prev_provider = task.get("current_provider")
+        rt_now = self._runtime_of(task)
+        self._finalize_run_stats(task, rt_now)
         old_rpc = self._rpcs.pop(task["id"], None)
         if old_rpc is not None:
             old_rpc.close()
@@ -1001,6 +1587,20 @@ class Scheduler:
             task["current_step"] = "failed"
             self._save(task)
             return
+        if task.get("executor") == "dsh":
+            rt = self._runtime_of(task)
+            err = rt.get("last_error")
+            if not err:
+                err = {
+                    "interrupted": "DSH 执行器异常中断（未返回 final 完成事件）",
+                    "empty_result": "DSH 返回空结果",
+                    "pool_unavailable": "DSH Provider 不可用",
+                }.get(kind, f"DSH 执行失败（{kind}）")
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = str(err)
+            self._save(task)
+            return
         # switch to next untried pre-resolved provider (each provider once)
         plan = task.get("provider_plan") or []
         tried = set(task.get("tried_providers") or [])
@@ -1034,7 +1634,10 @@ class Scheduler:
             resume = bool(task.get("session_id"))
             prompt = (_compose_continuation(task, str(prev_provider), new_provider, kind)
                       if resume else self._initial_prompt(task))
+            switch_started = time.time()
             self._start_pi(task, new_provider, exact_model, prompt, resume)
+            self._record_switch_stats(task, prev_provider, new_provider, exact_model, kind, switch_started)
+            self._save(task)
             return
         # no provider left -> block with options (do not loop)
         skipped = list(task.get("runtime_skipped") or [])
@@ -1087,6 +1690,7 @@ class Scheduler:
             self._pump(task)
             rt = self._runtime_of(task)
             if rt.get("abort_for_repeat") or rt.get("cleanup_executor"):
+                self._finalize_run_stats(task, rt)
                 rpc = self._rpcs.pop(task["id"], None)
                 if rpc is not None:
                     rpc.close(timeout=0.5)
@@ -1100,6 +1704,7 @@ class Scheduler:
                 return
             kind = self._failure_kind_of(task)
             if kind is None:
+                self._finalize_run_stats(task, rt)
                 done_rpc = self._rpcs.pop(task["id"], None)
                 if done_rpc is not None:
                     done_rpc.close()
@@ -1122,10 +1727,24 @@ class Scheduler:
         with self._watch_lock:
             return self._dispatch_locked(args)
 
+    def _validate_dsh_options(self, task: dict[str, Any], args: dict[str, Any]) -> str | None:
+        model = task.get("model")
+        if model not in self.cfg.dsh_models:
+            return (f"DSH 不支持模型 {model!r}（支持: {', '.join(self.cfg.dsh_models) or '无'}）；"
+                    "不会静默改用 Pi 或其他模型")
+        requested_provider = args.get("provider")
+        if requested_provider and str(requested_provider) != self.cfg.dsh_provider:
+            return (f"DSH 不支持 provider={requested_provider!r}（固定使用 {self.cfg.dsh_provider!r}）；"
+                    "不会静默改用 Pi 或其他 Provider")
+        if args.get("provider_order"):
+            return "DSH 不支持 provider_order 选项（无多路 Provider 切换）；不会静默改用 Pi 或其他模型"
+        return None
+
     def _dispatch_locked(self, args: dict[str, Any]) -> dict[str, Any]:
         project = str(Path(str(args.get("project") or ".")).expanduser().resolve())
         task_id = "p2-" + secrets.token_hex(4)
-        model = str(args.get("model") or self.cfg.default_model)
+        executor = str(args.get("executor") or "pi")
+        model = str(args.get("model") or (self.cfg.dsh_default_model if executor == "dsh" else self.cfg.default_model))
         acceptance = args.get("acceptance")
         if isinstance(acceptance, str):
             acceptance = [acceptance]
@@ -1133,7 +1752,7 @@ class Scheduler:
             "id": task_id, "status": "created", "project": project,
             "user_request": str(args.get("user_request") or ""),
             "acceptance": acceptance or [], "task_type": args.get("task_type") or "general",
-            "allowed_scope": args.get("allowed_scope", "项目目录内"), "executor": args.get("executor") or "pi",
+            "allowed_scope": args.get("allowed_scope", "项目目录内"), "executor": executor,
             "model": model, "locked_provider": args.get("provider") or None,
             "provider_order": args.get("provider_order"),
             "current_provider": None, "current_model": None, "actual_provider": None, "actual_model": None,
@@ -1142,19 +1761,36 @@ class Scheduler:
             "last_successful_operation": None, "current_step": "resolving_provider",
             "created_at": _now(), "updated_at": _now(),
         }
+        self._init_stats(task)
         self._prepare_task(task, args)
         self._preflight(task)
         self._save(task)
         if task.get("status") in ("failed", "blocked_needs_decision"):
             return self._snapshot(task)
-        if task["executor"] != "pi":
+        if task["executor"] not in ("pi", "dsh"):
             task["status"] = "failed"
-            task["error"] = f"不支持的执行器：{task['executor']}（P2 仅支持 pi）"
+            task["error"] = f"不支持的执行器：{task['executor']}（支持: pi, dsh）"
             self._save(task)
             return self._snapshot(task)
         if not Path(project).is_dir():
             task["status"] = "failed"
             task["error"] = f"项目目录不存在：{project}"
+            self._save(task)
+            return self._snapshot(task)
+        if task["executor"] == "dsh":
+            dsh_error = self._validate_dsh_options(task, args)
+            if dsh_error is not None:
+                task["status"] = "failed"
+                task["current_step"] = "failed"
+                task["error"] = dsh_error
+                self._save(task)
+                return self._snapshot(task)
+            task["dsh_provider"] = self.cfg.dsh_provider
+            task["dsh_model"] = task["model"]
+            provider = self.cfg.dsh_provider
+            exact_model = task["model"]
+            task["provider_plan"] = [[provider, exact_model]]
+            self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
             self._save(task)
             return self._snapshot(task)
         usable, skipped = self._resolve_providers(task)
@@ -1249,7 +1885,9 @@ class Scheduler:
                 return self._snapshot(task)
             answered_question = task.get("question")
             task["question"] = None
-            task["last_question_answer"] = {"question": answered_question, "answer": answer, "at": _now()}
+            answered = {"question": answered_question, "answer": answer, "at": _now()}
+            task["question_answer"] = answered
+            task["last_question_answer"] = answered
             task["status"] = "running"
             task["current_step"] = "running"
             self._save(task)
@@ -1370,15 +2008,16 @@ class Scheduler:
         rpc = self._rpcs.pop(task["id"], None)
         stopped = True
         if rpc is not None:
-            rpc.send({"id": "abort", "type": "abort"})
-            deadline = time.time() + 10
-            while time.time() < deadline:
-                self._pump(task)
-                if self._runtime_of(task)["settled"] or self._runtime_of(task)["process_exited"]:
-                    break
-                if rpc.proc.poll() is not None:
-                    break
-                time.sleep(0.1)
+            if getattr(rpc, "supports_abort", True):
+                rpc.send({"id": "abort", "type": "abort"})
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    self._pump(task)
+                    if self._runtime_of(task)["settled"] or self._runtime_of(task)["process_exited"]:
+                        break
+                    if rpc.proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
             rpc.close(timeout=0.5)
             if rpc.proc.poll() is None:
                 try:

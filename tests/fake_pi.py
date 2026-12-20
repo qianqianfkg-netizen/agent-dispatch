@@ -8,7 +8,26 @@ import uuid
 from pathlib import Path
 
 
+SCENARIO: dict = {}
+ACTIVE_PROMPT = ""
+
+
 def out(obj):
+    try:
+        if obj.get("type") == "message_end" and isinstance(obj.get("message"), dict):
+            msg = obj["message"]
+            if msg.get("role") == "assistant" and isinstance(SCENARIO, dict):
+                parts = [c.get("text", "") for c in msg.get("content") or [] if isinstance(c, dict) and c.get("type") == "text"]
+                has_text = bool("".join(parts).strip())
+                if has_text and msg.get("stopReason") != "error":
+                    role_usage = SCENARIO.get("role_usage") or {}
+                    usage = role_usage.get("B2") if "[Agent Dispatch 复核审查]" in ACTIVE_PROMPT else role_usage.get("B1")
+                    if usage is None:
+                        usage = SCENARIO.get("usage")
+                    if isinstance(usage, dict) and "usage" not in msg:
+                        msg["usage"] = usage
+    except Exception:
+        pass
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -51,6 +70,7 @@ resume_sid = arg("--session")
 project = os.getcwd()
 scenario_path = os.environ.get("FAKE_PI_SCENARIO")
 scenario = json.loads(Path(scenario_path).read_text(encoding="utf-8")) if scenario_path else {}
+SCENARIO = scenario
 state_dir = Path(os.environ.get("FAKE_PI_STATE_DIR", "/tmp/fake-pi-state"))
 state_dir.mkdir(parents=True, exist_ok=True)
 log({"event": "start", "argv": args, "provider": provider, "model": model,
@@ -139,9 +159,10 @@ for line in sys.stdin:
     elif ctype == "prompt":
         out({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True,
              "data": {"disposition": "started"}})
-        log({"event": "prompt", "provider": provider, "model": model, "session": sid,
-             "message": cmd.get("message", "")})
         message = cmd.get("message", "")
+        ACTIVE_PROMPT = message
+        log({"event": "prompt", "provider": provider, "model": model, "session": sid,
+             "message": message})
         # P3 scripted flows: review prompt / rework prompt / B1 bugfix steps
         if "[Agent Dispatch 复核审查]" in message and isinstance(scenario.get("p3_reviews"), list) and scenario["p3_reviews"]:
             steps = scenario["p3_reviews"]
