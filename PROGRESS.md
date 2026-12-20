@@ -1,7 +1,7 @@
 # PROGRESS.md — Agent Dispatch 当前状态快照
 
 > 动态台账，非追加日志。长期规则见 [AGENTS.md](AGENTS.md)，全局规范见 [../../RULES.md](../../RULES.md)。
-> 状态头：`更新: 2026-12-20` | `代码基线: 87fa3b2` | `工作树: clean` | `活跃任务: P5 实现完成，调度器/本地 MCP 验证通过；桌面宿主两链路待实机验收`
+> 状态头：`更新: 2026-12-20` | `代码基线: c9acf3a` | `工作树: clean` | `活跃任务: P5 实现完成，调度器/本地 MCP 验证通过；桌面宿主两链路待实机验收`
 
 ## 一、当前基线
 - P0–P4 已通过并提交（P4 离线 43/43，证据 `docs/P4_VERIFICATION.md`；P3 真实 Pi 证据 `docs/p3/live-task.json`）。
