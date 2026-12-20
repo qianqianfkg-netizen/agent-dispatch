@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Deterministic fake Pi CLI for P2 scheduler tests (never touches network/models)."""
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def log(entry):
+    path = os.environ.get("FAKE_PI_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+args = sys.argv[1:]
+if "--list-models" in args:
+    idx = args.index("--list-models")
+    request = args[idx + 1] if idx + 1 < len(args) else ""
+    raw_catalog = os.environ.get("FAKE_PI_CATALOG", "{}")
+    if raw_catalog.strip().startswith("{"):
+        catalog = json.loads(raw_catalog)
+    else:
+        catalog = json.loads(Path(raw_catalog).read_text(encoding="utf-8")) if Path(raw_catalog).exists() else {}
+    print("provider  model")
+    for row in catalog.get(request, []):
+        print(f"{row[0]}  {row[1]}")
+    sys.exit(0)
+
+if "--mode" not in args or args.index("--mode") + 1 >= len(args) or args[args.index("--mode") + 1] != "rpc":
+    sys.exit(2)
+
+
+def arg(name, default=None):
+    if name in args:
+        i = args.index(name)
+        return args[i + 1] if i + 1 < len(args) else default
+    return default
+
+
+provider = arg("--provider")
+model = arg("--model")
+resume_sid = arg("--session")
+project = os.getcwd()
+scenario_path = os.environ.get("FAKE_PI_SCENARIO")
+scenario = json.loads(Path(scenario_path).read_text(encoding="utf-8")) if scenario_path else {}
+state_dir = Path(os.environ.get("FAKE_PI_STATE_DIR", "/tmp/fake-pi-state"))
+state_dir.mkdir(parents=True, exist_ok=True)
+log({"event": "start", "argv": args, "provider": provider, "model": model,
+     "session": resume_sid, "cwd": project, "pid": os.getpid()})
+sid = resume_sid or f"fake-sid-{uuid.uuid4().hex[:8]}"
+state_file = state_dir / f"{sid}.json"
+state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"write_done": False}
+provider_cfg = (scenario.get("providers") or {}).get(provider) or {}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        cmd = json.loads(line)
+    except Exception:
+        continue
+    ctype = cmd.get("type")
+    if ctype == "get_state":
+        out({"type": "response", "id": cmd.get("id"), "command": "get_state", "success": True,
+             "data": {"sessionId": sid}})
+    elif ctype == "prompt":
+        out({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True,
+             "data": {"disposition": "started"}})
+        log({"event": "prompt", "provider": provider, "model": model, "session": sid,
+             "message": cmd.get("message", "")})
+        wf = provider_cfg.get("write_file") or scenario.get("write_file")
+        if wf and not state.get("write_done"):
+            path = Path(wf)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("write\n")
+            state["write_done"] = True
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            out({"type": "tool_execution_start", "toolCallId": "t1", "toolName": "write",
+                 "args": {"path": wf}})
+            out({"type": "tool_execution_end", "toolCallId": "t1", "toolName": "write",
+                 "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False})
+        behavior = provider_cfg.get("behavior", "success")
+        if behavior == "write_then_fail":
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": ""}],
+                "provider": provider, "model": model, "stopReason": "error",
+                "errorMessage": "provider 暂不可用（可尝试 0/3；原因：模型限流×3）"}})
+            out({"type": "agent_settled", "aborted": False})
+        elif behavior == "empty":
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [], "provider": provider, "model": model,
+                "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+        else:
+            text = provider_cfg.get("final_text") or scenario.get("final_text") or "DONE"
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+    elif ctype == "abort":
+        out({"type": "response", "id": cmd.get("id"), "command": "abort", "success": True})
+        out({"type": "message_end", "message": {
+            "role": "assistant", "content": [], "provider": provider, "model": model,
+            "stopReason": "aborted"}})
+        out({"type": "agent_settled", "aborted": True})

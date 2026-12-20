@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""P2 local scheduler: one dispatch -> provider selection -> Pi RPC with session-preserving switch.
+
+Standard library only. Persists task summaries under the state dir; Pi processes live
+inside this scheduler process (MCP server), one active RPC per task.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PI_BIN = "/Users/qianqian/.local/bin/pi"
+NODE_BIN = "node"
+HUB_QUERY_SCRIPT = "/Users/qianqian/Workspace/plugins/pi-workbuddy-hub/bin/pool-status.mjs"
+HUB_PROVIDERS = {"workbuddy", "workbuddy-global"}
+
+DEFAULT_ROUTES: dict[str, list[list[str]]] = {
+    "deepseek-v4.1-flash": [
+        ["workbuddy-global", "deepseek-v4.1-flash"],
+        ["workbuddy", "deepseek-v4.1-flash"],
+        ["opencode-go", "deepseek-v4.1-flash"],
+    ],
+    "deepseek-v4-pro": [
+        ["workbuddy", "deepseek-v4-pro"],
+        ["opencode-go", "deepseek-v4-pro"],
+    ],
+    "hy4flash-free": [
+        ["workbuddy-global", "hy4flash-free"],
+        ["workbuddy", "hy4flash-free"],
+    ],
+    "gpt-6.3-astra": [["openai-codex", "gpt-6.3-astra"]],
+}
+DEFAULT_PAID_FALLBACKS: dict[str, list[list[str]]] = {
+    "deepseek-v4.1-flash": [["deepseek", "deepseek-flash"]],
+    "deepseek-v4-pro": [["deepseek", "deepseek-pro"]],
+}
+COMPLETED_STATUSES = {"completed", "failed", "blocked_needs_decision", "cancelled", "waiting_question"}
+
+
+@dataclass
+class SchedulerConfig:
+    state_dir: Path
+    pi_bin: str = PI_BIN
+    node_bin: str = NODE_BIN
+    hub_query_script: str = HUB_QUERY_SCRIPT
+    session_dir: str | None = None
+    default_model: str = "deepseek-v4.1-flash"
+    routes: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_ROUTES))
+    paid_fallbacks: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PAID_FALLBACKS))
+
+    @classmethod
+    def load(cls, state_dir: str | Path, config_path: str | None = None) -> "SchedulerConfig":
+        cfg = cls(state_dir=Path(state_dir))
+        if config_path:
+            data = json.loads(Path(config_path).read_text(encoding="utf-8"))
+            for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model"):
+                if key in data and data[key] is not None:
+                    setattr(cfg, key, data[key])
+            if "routes" in data:
+                cfg.routes = data["routes"]
+            if "paid_fallbacks" in data:
+                cfg.paid_fallbacks = data["paid_fallbacks"]
+        return cfg
+
+
+class PiRpc:
+    def __init__(self, args: list[str], cwd: str):
+        self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.records: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self) -> None:
+        assert self.proc.stdout is not None
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                break
+            try:
+                obj = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            with self.lock:
+                self.records.append(obj)
+
+    def send(self, obj: dict[str, Any]) -> None:
+        if self.proc.stdin is None:
+            return
+        try:
+            self.proc.stdin.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+            self.proc.stdin.flush()
+        except Exception:
+            pass
+
+    def snapshot(self, start: int) -> tuple[list[dict[str, Any]], int]:
+        with self.lock:
+            return list(self.records[start:]), len(self.records)
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+def _now() -> float:
+    return round(time.time(), 3)
+
+
+def _compose_prompt(task: dict[str, Any]) -> str:
+    acceptance = task.get("acceptance") or []
+    acc_lines = "\n".join(f"- {item}" for item in acceptance) if isinstance(acceptance, list) else f"- {acceptance}"
+    return (
+        f"[Agent Dispatch 任务] 任务号: {task['id']}\n"
+        f"项目目录: {task.get('project')}\n"
+        f"用户原话: {task.get('user_request')}\n"
+        f"验收标准:\n{acc_lines or '- 完成用户要求'}\n"
+        f"任务类型: {task.get('task_type') or 'general'}\n"
+        f"允许范围: {task.get('allowed_scope') or '项目目录内'}\n"
+        "固定规则: 遵守项目 AGENTS.md 与 ~/Workspace/RULES.md；不要执行 git add/commit/push；"
+        "不要修改允许范围之外的文件；遇需要决定时提出。完成后给出简明结果与验证证据。"
+    )
+
+
+def _compose_continuation(task: dict[str, Any], prev_provider: str, new_provider: str, reason: str) -> str:
+    last_op = task.get("last_successful_operation")
+    last_text = json.dumps(last_op, ensure_ascii=False) if last_op else "无"
+    acc = task.get("acceptance") or []
+    acc_text = "；".join(str(item) for item in acc) if isinstance(acc, list) else str(acc)
+    return (
+        f"[Agent Dispatch 续接] 任务号: {task['id']}\n"
+        f"上一轮在 provider={prev_provider} 中断（原因: {reason}）。当前已切换 provider={new_provider}，"
+        f"模型保持 {task.get('model')}。\n"
+        f"最近一次成功操作记录: {last_text}\n"
+        f"请先检查项目目录中已落盘的改动和上次工具执行结果，不要重复已完成的操作"
+        f"（尤其不要重复写入、删除、提交或外部调用），然后继续完成原任务。\n"
+        f"验收标准: {acc_text or '完成用户要求'}"
+    )
+
+
+class Scheduler:
+    def __init__(self, config: SchedulerConfig):
+        self.cfg = config
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        self._rpcs: dict[str, PiRpc] = {}
+        self._runtime: dict[str, dict[str, Any]] = {}
+        self._catalog_cache: dict[str, tuple[float, set[tuple[str, str]]]] = {}
+
+    # ------------------------------------------------------------------ storage
+    def _task_path(self, task_id: str) -> Path:
+        return self.cfg.state_dir / f"{task_id}.json"
+
+    def _save(self, task: dict[str, Any]) -> None:
+        task["updated_at"] = _now()
+        path = self._task_path(task["id"])
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _load(self, task_id: str) -> dict[str, Any] | None:
+        path = self._task_path(task_id)
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _snapshot(self, task: dict[str, Any]) -> dict[str, Any]:
+        fields = (
+            "id", "status", "project", "model", "executor", "current_provider", "current_model",
+            "actual_provider", "actual_model", "session_id", "result", "error", "question",
+            "decision", "switch_trail", "last_successful_operation", "current_step",
+            "acceptance", "user_request", "task_type", "allowed_scope", "created_at", "updated_at",
+        )
+        snap = {key: task.get(key) for key in fields if key in task}
+        snap["task_id"] = task["id"]
+        return snap
+
+    # ------------------------------------------------------------------ probes
+    def _catalog(self, model_request: str) -> set[tuple[str, str]]:
+        cached = self._catalog_cache.get(model_request)
+        if cached is not None and time.time() - cached[0] < 60:
+            return cached[1]
+        env = dict(os.environ, PI_OFFLINE="1")
+        try:
+            proc = subprocess.run([self.cfg.pi_bin, "--list-models", model_request], capture_output=True,
+                                  text=True, timeout=30, env=env)
+            rows: set[tuple[str, str]] = set()
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] != "provider":
+                    rows.add((parts[0], parts[1]))
+        except Exception:
+            rows = set()
+        self._catalog_cache[model_request] = (time.time(), rows)
+        return rows
+
+    def _hub_query(self, provider: str, model: str) -> dict[str, Any]:
+        script = Path(self.cfg.hub_query_script)
+        if not script.exists():
+            return {"status": "error"}
+        try:
+            proc = subprocess.run([self.cfg.node_bin, str(script), provider, model], capture_output=True,
+                                  text=True, timeout=15)
+            if proc.returncode != 0:
+                return {"status": "error"}
+            data = json.loads(proc.stdout)
+            return {
+                "status": data.get("status"),
+                "earliestRetryAtMs": data.get("earliestRetryAtMs"),
+                "reasons": data.get("reasons"),
+                "tryableAccounts": data.get("tryableAccounts"),
+                "totalAccounts": data.get("totalAccounts"),
+            }
+        except Exception:
+            return {"status": "error"}
+
+    def _resolve_providers(self, task: dict[str, Any]) -> tuple[list[list[str]], list[dict[str, Any]]]:
+        model = task["model"]
+        route = {provider: exact for provider, exact in self.cfg.routes.get(model, [])}
+        candidates: list[list[str]] = []
+        skipped: list[dict[str, Any]] = []
+        locked = task.get("locked_provider")
+        if locked:
+            if locked in route:
+                candidates.append([locked, route[locked]])
+            else:
+                skipped.append({"provider": locked, "reason": "model_not_configured"})
+            return self._filter_candidates(model, candidates, skipped, locked=True)
+        order = task.get("provider_order")
+        if order:
+            for provider in order:
+                if provider in route:
+                    candidates.append([provider, route[provider]])
+                else:
+                    skipped.append({"provider": provider, "reason": "model_not_configured"})
+        else:
+            candidates = [[provider, exact] for provider, exact in self.cfg.routes.get(model, [])]
+        return self._filter_candidates(model, candidates, skipped, locked=False)
+
+    def _filter_candidates(self, model: str, candidates: list[list[str]], skipped: list[dict[str, Any]],
+                           locked: bool) -> tuple[list[list[str]], list[dict[str, Any]]]:
+        rows = self._catalog(model)
+        usable: list[list[str]] = []
+        for provider, exact_model in candidates:
+            if exact_model != model:
+                skipped.append({"provider": provider, "reason": "model_mismatch_not_same"})
+                continue
+            if (provider, exact_model) not in rows:
+                skipped.append({"provider": provider, "reason": "not_authorized_or_model_missing"})
+                continue
+            if provider in HUB_PROVIDERS:
+                hub = self._hub_query(provider, exact_model)
+                if hub.get("status") == "unavailable":
+                    skipped.append({
+                        "provider": provider, "reason": "pool_unavailable",
+                        **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {}),
+                        **({"reasons": hub.get("reasons")} if hub.get("reasons") else {}),
+                        **({"tryableAccounts": hub.get("tryableAccounts"), "totalAccounts": hub.get("totalAccounts")}
+                           if hub.get("totalAccounts") is not None else {}),
+                    })
+                    continue
+            usable.append([provider, exact_model])
+        return usable, skipped
+
+    def _decision(self, task: dict[str, Any], skipped: list[dict[str, Any]], reason: str, locked: bool) -> dict[str, Any]:
+        options: list[dict[str, Any]] = []
+        retries = [item["earliestRetryAtMs"] for item in skipped if isinstance(item.get("earliestRetryAtMs"), (int, float))]
+        if retries:
+            options.append({
+                "id": "wait_recovery", "label": "等待恢复",
+                "earliestRetryAtMs": min(retries),
+                "description": "等相关 Provider 账号冷却/额度恢复后再派发，期间不调用模型、不扣费。",
+            })
+        options.append({
+            "id": "change_model", "label": "改选模型",
+            "choices": sorted(self.cfg.routes.keys()),
+            "description": "换一个已有授权的模型重新派发。",
+        })
+        if not locked:
+            for provider, exact_model in self.cfg.paid_fallbacks.get(task["model"], []):
+                rows = self._catalog(exact_model)
+                if (provider, exact_model) in rows:
+                    options.append({
+                        "id": f"authorize_paid:{provider}:{exact_model}", "label": "授权付费切换",
+                        "provider": provider, "model": exact_model,
+                        "description": "需你明确授权后才使用该付费渠道；未经授权不会调用。",
+                    })
+        safe_skipped = [
+            {key: item.get(key) for key in ("provider", "reason", "earliestRetryAtMs", "reasons", "tryableAccounts", "totalAccounts")
+             if item.get(key) is not None}
+            for item in skipped
+        ]
+        return {"reason": reason, "locked": locked, "skipped": safe_skipped, "options": options}
+
+    # ------------------------------------------------------------------ Pi RPC run loop
+    def _runtime_of(self, task: dict[str, Any]) -> dict[str, Any]:
+        return self._runtime.setdefault(task["id"], {
+            "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
+            "model_mismatch": None, "process_exited": False,
+        })
+
+    def _start_pi(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
+        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model]
+        if self.cfg.session_dir:
+            args.extend(["--session-dir", self.cfg.session_dir])
+        if resume and task.get("session_id"):
+            args.extend(["--session", task["session_id"]])
+        task["current_provider"] = provider
+        task["current_model"] = exact_model
+        task["current_step"] = "running"
+        task["status"] = "running"
+        task["question"] = None
+        task["error"] = None
+        rpc = PiRpc(args, str(Path(task["project"])))
+        self._rpcs[task["id"]] = rpc
+        self._runtime[task["id"]] = {
+            "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
+            "model_mismatch": None, "process_exited": False,
+        }
+        rpc.send({"id": "state", "type": "get_state"})
+        rpc.send({"id": f"prompt-{task['id']}", "type": "prompt", "message": prompt})
+        self._save(task)
+        self._pump(task)
+
+    def _pump(self, task: dict[str, Any]) -> None:
+        rpc = self._rpcs.get(task["id"])
+        if rpc is None:
+            return
+        rt = self._runtime_of(task)
+        records, rt["cursor"] = rpc.snapshot(rt["cursor"])
+        changed = False
+        for rec in records:
+            rtype = rec.get("type")
+            if rtype == "extension_ui_request" and rec.get("method") in ("select", "input", "confirm", "editor"):
+                task["question"] = {k: rec.get(k) for k in ("id", "method", "title", "message", "options")}
+                task["status"] = "waiting_question"
+                task["current_step"] = "waiting_question"
+                changed = True
+            elif rtype == "response" and rec.get("command") == "get_state" and rec.get("success"):
+                data = rec.get("data") or {}
+                sid = data.get("sessionId") or data.get("session_id")
+                if sid:
+                    task["session_id"] = sid
+                    changed = True
+            elif rtype == "message_end":
+                msg = rec.get("message") or {}
+                if msg.get("role") == "assistant":
+                    parts = [c.get("text", "") for c in msg.get("content") or [] if c.get("type") == "text"]
+                    if parts:
+                        rt["final_text"] = "".join(parts)
+                    expected_provider = task.get("current_provider")
+                    expected_model = task.get("current_model")
+                    actual_provider = msg.get("provider")
+                    actual_model = msg.get("model")
+                    if actual_provider:
+                        task["actual_provider"] = actual_provider
+                    if actual_model:
+                        task["actual_model"] = actual_model
+                    if (actual_provider and actual_provider != expected_provider) or (
+                            actual_model and actual_model != expected_model):
+                        rt["model_mismatch"] = {
+                            "expected_provider": expected_provider, "expected_model": expected_model,
+                            "actual_provider": actual_provider, "actual_model": actual_model,
+                        }
+                    if msg.get("stopReason") == "error":
+                        rt["last_error"] = msg.get("errorMessage") or "assistant error"
+                    changed = True
+            elif rtype == "tool_execution_end":
+                obj = {
+                    "tool": rec.get("toolName"), "tool_call_id": rec.get("toolCallId"),
+                    "is_error": bool(rec.get("isError")), "at": _now(),
+                }
+                task["last_successful_operation"] = obj
+                changed = True
+            elif rtype == "agent_settled":
+                rt["settled"] = True
+                rt["aborted"] = bool(rec.get("aborted"))
+                changed = True
+        if rpc.proc.poll() is not None and not rt["settled"]:
+            rt["process_exited"] = True
+            changed = True
+        if changed:
+            self._save(task)
+
+    def _failure_kind_of(self, task: dict[str, Any]) -> str | None:
+        rt = self._runtime_of(task)
+        if not rt["settled"] and not rt["process_exited"]:
+            return None
+        if rt["aborted"]:
+            return "cancelled"
+        if rt["model_mismatch"]:
+            return "model_mismatch"
+        if rt["last_error"]:
+            msg = str(rt["last_error"])
+            if any(marker in msg for marker in ("可尝试 0/", "无可用账号", "POOL_UNAVAILABLE", "暂不可用（可尝试 0")):
+                return "pool_unavailable"
+            return "provider_error"
+        if not rt["settled"]:
+            return "interrupted"
+        if not rt["final_text"].strip():
+            return "empty_result"
+        return None
+
+    def _finish_failure(self, task: dict[str, Any], kind: str) -> None:
+        prev_provider = task.get("current_provider")
+        old_rpc = self._rpcs.pop(task["id"], None)
+        if old_rpc is not None:
+            old_rpc.close()
+        if kind == "cancelled":
+            task["status"] = "cancelled"
+            task["current_step"] = "cancelled"
+            task["switch_trail"].append({"from_provider": prev_provider, "to_provider": None, "reason": kind, "at": _now()})
+            self._save(task)
+            return
+        if kind == "model_mismatch":
+            task["status"] = "failed"
+            task["error"] = "实际 Provider/模型与要求的组合不一致，已停止（不静默换模型）"
+            task["current_step"] = "failed"
+            self._save(task)
+            return
+        # switch to next untried pre-resolved provider (each provider once)
+        plan = task.get("provider_plan") or []
+        tried = set(task.get("tried_providers") or [])
+        if prev_provider:
+            tried.add(prev_provider)
+        nxt: list[str] | None = None
+        for entry in plan:
+            provider, exact_model = entry[0], entry[1]
+            if provider in tried:
+                continue
+            if provider in HUB_PROVIDERS:
+                hub = self._hub_query(provider, exact_model)
+                if hub.get("status") == "unavailable":
+                    tried.add(provider)
+                    task.setdefault("runtime_skipped", []).append({"provider": provider, "reason": "pool_unavailable",
+                                                                    **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {})})
+                    continue
+            nxt = [provider, exact_model]
+            break
+        task["tried_providers"] = sorted(tried)
+        if nxt is not None and not task.get("locked_provider"):
+            new_provider, exact_model = nxt
+            task["switch_trail"].append({
+                "from_provider": prev_provider, "to_provider": new_provider,
+                "model": exact_model, "reason": kind, "at": _now(),
+                "session_id": task.get("session_id"),
+            })
+            task["status"] = "switching"
+            task["current_step"] = "switching_provider"
+            self._save(task)
+            resume = bool(task.get("session_id"))
+            prompt = (_compose_continuation(task, str(prev_provider), new_provider, kind)
+                      if resume else _compose_prompt(task))
+            self._start_pi(task, new_provider, exact_model, prompt, resume)
+            return
+        # no provider left -> block with options (do not loop)
+        skipped = list(task.get("runtime_skipped") or [])
+        skipped.extend({"provider": p, "reason": "failed_tried"} for p in sorted(tried))
+        decision = self._decision(task, skipped, kind, locked=bool(task.get("locked_provider")))
+        task["status"] = "blocked_needs_decision"
+        task["decision"] = decision
+        task["current_step"] = "blocked_needs_decision"
+        task["error"] = None
+        self._save(task)
+
+    def _drive(self, task: dict[str, Any]) -> None:
+        """Pump until terminal/question/blocked or needs wait."""
+        for _ in range(20):
+            self._pump(task)
+            if task["status"] in ("waiting_question", "blocked_needs_decision", "cancelled", "failed", "completed"):
+                return
+            rt = self._runtime_of(task)
+            if not rt["settled"] and not rt["process_exited"]:
+                return
+            kind = self._failure_kind_of(task)
+            if kind is None:
+                # 只有 settled、未中止、有非空最终回复且实际模型校验通过才算完成
+                task["status"] = "completed"
+                task["result"] = rt["final_text"]
+                task["current_step"] = "completed"
+                task["error"] = None
+                done_rpc = self._rpcs.pop(task["id"], None)
+                if done_rpc is not None:
+                    done_rpc.close()
+                self._save(task)
+                return
+            self._finish_failure(task, kind)
+            if task["status"] in ("blocked_needs_decision", "cancelled", "failed"):
+                return
+
+    # ------------------------------------------------------------------ public api
+    def dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
+        project = str(Path(str(args.get("project") or ".")).expanduser().resolve())
+        task_id = "p2-" + secrets.token_hex(4)
+        model = str(args.get("model") or self.cfg.default_model)
+        acceptance = args.get("acceptance")
+        if isinstance(acceptance, str):
+            acceptance = [acceptance]
+        task: dict[str, Any] = {
+            "id": task_id, "status": "created", "project": project,
+            "user_request": str(args.get("user_request") or ""),
+            "acceptance": acceptance or [], "task_type": args.get("task_type") or "general",
+            "allowed_scope": args.get("allowed_scope") or "项目目录内", "executor": args.get("executor") or "pi",
+            "model": model, "locked_provider": args.get("provider") or None,
+            "provider_order": args.get("provider_order"),
+            "current_provider": None, "current_model": None, "actual_provider": None, "actual_model": None,
+            "session_id": None, "result": "", "error": None, "question": None, "decision": None,
+            "switch_trail": [], "tried_providers": [], "provider_plan": [],
+            "last_successful_operation": None, "current_step": "resolving_provider",
+            "created_at": _now(), "updated_at": _now(),
+        }
+        self._save(task)
+        if task["executor"] != "pi":
+            task["status"] = "failed"
+            task["error"] = f"不支持的执行器：{task['executor']}（P2 仅支持 pi）"
+            self._save(task)
+            return self._snapshot(task)
+        if not Path(project).is_dir():
+            task["status"] = "failed"
+            task["error"] = f"项目目录不存在：{project}"
+            self._save(task)
+            return self._snapshot(task)
+        usable, skipped = self._resolve_providers(task)
+        task["provider_plan"] = usable
+        if not usable:
+            task["status"] = "blocked_needs_decision"
+            task["decision"] = self._decision(task, skipped, "no_available_provider", locked=bool(task.get("locked_provider")))
+            task["current_step"] = "blocked_needs_decision"
+            self._save(task)
+            return self._snapshot(task)
+        provider, exact_model = usable[0]
+        self._start_pi(task, provider, exact_model, _compose_prompt(task), resume=False)
+        self._save(task)
+        return self._snapshot(task)
+
+    def wait(self, task_id: str, timeout_sec: float = 30.0) -> dict[str, Any]:
+        task = self._load(task_id)
+        if task is None:
+            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+        deadline = time.time() + max(0.1, min(float(timeout_sec), 120.0))
+        while True:
+            self._drive(task)
+            if task["status"] in COMPLETED_STATUSES:
+                return self._snapshot(task)
+            if time.time() >= deadline:
+                return self._snapshot(task)
+            time.sleep(0.2)
+
+    def reply(self, task_id: str, answer: str) -> dict[str, Any]:
+        task = self._load(task_id)
+        if task is None:
+            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+        if task["status"] == "waiting_question" and task.get("question"):
+            rpc = self._rpcs.get(task_id)
+            if rpc is not None:
+                qid = task["question"]["id"]
+                method = task["question"].get("method")
+                if method == "confirm":
+                    payload = {"type": "extension_ui_response", "id": qid,
+                               "confirmed": str(answer).lower() in ("true", "yes", "1", "ok")}
+                else:
+                    payload = {"type": "extension_ui_response", "id": qid, "value": answer}
+                rpc.send(payload)
+            task["question"] = None
+            task["status"] = "running"
+            task["current_step"] = "running"
+            self._save(task)
+            self._drive(task)
+            return self._snapshot(task)
+        if task["status"] == "blocked_needs_decision":
+            return self._handle_decision(task, str(answer))
+        return self._snapshot(task)
+
+    def _handle_decision(self, task: dict[str, Any], answer: str) -> dict[str, Any]:
+        decision = task.get("decision") or {}
+        options = [opt for opt in decision.get("options", []) if isinstance(opt, dict)]
+        ids = {opt.get("id") for opt in options}
+        if answer in ("wait_recovery",) and "wait_recovery" in ids:
+            opt = next(opt for opt in options if opt.get("id") == "wait_recovery")
+            decision["reply"] = "wait_recovery"
+            decision["waitUntilMs"] = opt.get("earliestRetryAtMs")
+            task["decision"] = decision
+            task["status"] = "blocked_needs_decision"
+            self._save(task)
+            return self._snapshot(task)
+        if answer.startswith("authorize_paid:") and answer in ids:
+            parts = answer.split(":", 2)
+            if len(parts) == 3:
+                provider, model = parts[1], parts[2]
+                task["model"] = model
+                task["locked_provider"] = provider
+                task["provider_order"] = [provider]
+                task["provider_plan"] = []
+                task["decision"] = None
+                task["status"] = "created"
+                self._save(task)
+                usable, skipped = ([[provider, model]], []) if (provider, model) in self._catalog(model) else ([], [
+                    {"provider": provider, "reason": "not_authorized_or_model_missing"}])
+                task["provider_plan"] = usable
+                if not usable:
+                    task["status"] = "blocked_needs_decision"
+                    task["decision"] = self._decision(task, skipped, "no_available_provider", True)
+                    self._save(task)
+                    return self._snapshot(task)
+                provider, exact_model = usable[0]
+                self._start_pi(task, provider, exact_model, _compose_prompt(task), resume=False)
+                self._drive(task)
+                return self._snapshot(task)
+        if answer.startswith("change_model:"):
+            model = answer.split(":", 1)[1]
+            if model in self.cfg.routes:
+                task["model"] = model
+                task["locked_provider"] = None
+                task["provider_plan"] = []
+                task["decision"] = None
+                task["status"] = "created"
+                self._save(task)
+                usable, skipped = self._resolve_providers(task)
+                task["provider_plan"] = usable
+                if not usable:
+                    task["status"] = "blocked_needs_decision"
+                    task["decision"] = self._decision(task, skipped, "no_available_provider", False)
+                    self._save(task)
+                    return self._snapshot(task)
+                provider, exact_model = usable[0]
+                self._start_pi(task, provider, exact_model, _compose_prompt(task), resume=False)
+                self._drive(task)
+                return self._snapshot(task)
+        task["decision"] = {**decision, "reply_error": "无效的选择"}
+        self._save(task)
+        return self._snapshot(task)
+
+    def get(self, task_id: str) -> dict[str, Any]:
+        task = self._load(task_id)
+        if task is None:
+            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+        self._drive(task)
+        return self._snapshot(task)
+
+    def cancel(self, task_id: str) -> dict[str, Any]:
+        task = self._load(task_id)
+        if task is None:
+            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+        if task.get("status") in ("completed", "failed", "cancelled"):
+            return self._snapshot(task)
+        if task.get("status") == "blocked_needs_decision":
+            task["status"] = "cancelled"
+            task["current_step"] = "cancelled"
+            self._save(task)
+            return self._snapshot(task)
+        rpc = self._rpcs.get(task_id)
+        if rpc is not None:
+            rpc.send({"id": "abort", "type": "abort"})
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                self._pump(task)
+                if self._runtime_of(task)["settled"] or self._runtime_of(task)["process_exited"]:
+                    break
+                time.sleep(0.1)
+            self._rpcs.pop(task_id, None)
+            rpc.close()
+        task["status"] = "cancelled"
+        task["current_step"] = "cancelled"
+        task["question"] = None
+        self._save(task)
+        return self._snapshot(task)
