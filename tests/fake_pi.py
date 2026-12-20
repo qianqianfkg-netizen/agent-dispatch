@@ -55,7 +55,10 @@ state_dir = Path(os.environ.get("FAKE_PI_STATE_DIR", "/tmp/fake-pi-state"))
 state_dir.mkdir(parents=True, exist_ok=True)
 log({"event": "start", "argv": args, "provider": provider, "model": model,
      "session": resume_sid, "cwd": project, "pid": os.getpid()})
-sid = resume_sid or f"fake-sid-{uuid.uuid4().hex[:8]}"
+if resume_sid and scenario.get("override_resume_sid"):
+    sid = str(scenario["override_resume_sid"])
+else:
+    sid = resume_sid or str(scenario.get("fixed_sid") or f"fake-sid-{uuid.uuid4().hex[:8]}")
 state_file = state_dir / f"{sid}.json"
 state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"write_done": False}
 provider_cfg = (scenario.get("providers") or {}).get(provider) or {}
@@ -69,17 +72,27 @@ def next_index(name, length):
     return min(idx, max(0, length - 1))
 
 
-def emit_p3_files(files):
-    if not isinstance(files, dict):
-        return
-    for rel, content in files.items():
-        path = Path(project) / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(content), encoding="utf-8")
-        out({"type": "tool_execution_start", "toolCallId": f"w-{rel}", "toolName": "write",
-             "args": {"path": str(path)}})
-        out({"type": "tool_execution_end", "toolCallId": f"w-{rel}", "toolName": "write",
-             "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False})
+def emit_p3_files(files, symlinks=None):
+    if isinstance(files, dict):
+        for rel, content in files.items():
+            path = Path(project) / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(content), encoding="utf-8")
+            out({"type": "tool_execution_start", "toolCallId": f"w-{rel}", "toolName": "write",
+                 "args": {"path": str(path)}})
+            out({"type": "tool_execution_end", "toolCallId": f"w-{rel}", "toolName": "write",
+                 "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False})
+    if isinstance(symlinks, dict):
+        for rel, target in symlinks.items():
+            path = Path(project) / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() or path.is_symlink():
+                path.unlink()
+            os.symlink(str(target), str(path))
+            out({"type": "tool_execution_start", "toolCallId": f"s-{rel}", "toolName": "write",
+                 "args": {"path": str(path)}})
+            out({"type": "tool_execution_end", "toolCallId": f"s-{rel}", "toolName": "write",
+                 "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False})
 
 for line in sys.stdin:
     line = line.strip()
@@ -122,7 +135,7 @@ for line in sys.stdin:
                 isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 返工]" in message):
             steps = scenario["p3_b1_steps"]
             step = steps[next_index("b1", len(steps))]
-            emit_p3_files(step.get("write_files") or {})
+            emit_p3_files(step.get("write_files") or {}, step.get("symlinks") or {})
             text = step.get("final_text", "已完成修复")
             out({"type": "message_end", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": text}],

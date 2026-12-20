@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""P3 helpers: git baseline/delta, quick verification, skill hashing, review verdict parsing."""
+"""P3 helpers: git baseline/delta, isolated quick verification, skill hashing, review helpers."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,10 @@ OIL_BUG_FIX_SKILL = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
 OIL_CODE_REVIEW_SKILL = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
 MAX_DIFF_CHARS = 4000
 MAX_OUTPUT_CHARS = 1500
+IGNORED_DIRS = {
+    ".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache",
+    ".next", ".tooling", ".mypy_cache", "dist", "build", ".build", "coverage",
+}
 
 
 def file_sha256(path: Path) -> str | None:
@@ -35,10 +42,68 @@ def _git(repo: Path, *args: str) -> tuple[int, str]:
         return 1, ""
 
 
+def _safe_rel(rel: str) -> bool:
+    if not rel:
+        return False
+    p = Path(rel)
+    return not p.is_absolute() and ".." not in p.parts
+
+
+def _entry_of(repo: Path, rel: str, status: str) -> dict[str, Any] | None:
+    """记录文件指纹；符号链接只记录链接目标文本，绝不读取/哈希项目外目标。"""
+    if not _safe_rel(rel):
+        return None
+    fp = repo / rel
+    try:
+        if fp.is_symlink():
+            link = os.readlink(fp)
+            return {
+                "status": status, "exists": True, "symlink": True,
+                "hash": hashlib.sha256(("symlink:" + link).encode("utf-8")).hexdigest(),
+            }
+    except Exception:
+        pass
+    try:
+        root = repo.resolve()
+        resolved = fp.resolve()
+        if not resolved.is_relative_to(root) or not fp.is_file():
+            return {"status": status, "exists": False, "symlink": False, "hash": None}
+        return {"status": status, "exists": True, "symlink": False, "hash": file_sha256(fp)}
+    except Exception:
+        return {"status": status, "exists": False, "symlink": False, "hash": None}
+
+
+def _filesystem_snapshot(repo: Path) -> dict[str, Any]:
+    entries: dict[str, dict[str, Any]] = {}
+    for current, dirs, files in os.walk(repo, followlinks=False):
+        base = Path(current)
+        kept_dirs: list[str] = []
+        for d in dirs:
+            dp = base / d
+            if d in IGNORED_DIRS:
+                continue
+            if dp.is_symlink():
+                rel = str(dp.relative_to(repo))
+                entry = _entry_of(repo, rel, "??")
+                if entry is not None:
+                    entries[rel] = entry
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for f in files:
+            fp = base / f
+            rel = str(fp.relative_to(repo))
+            if fp.is_symlink() or fp.is_file():
+                entry = _entry_of(repo, rel, "??")
+                if entry is not None:
+                    entries[rel] = entry
+    return {"is_git": False, "head": None, "entries": entries}
+
+
 def git_snapshot(repo: Path) -> dict[str, Any]:
     rc, out = _git(repo, "rev-parse", "--is-inside-work-tree")
     if rc != 0 or out.strip() != "true":
-        return {"is_git": False, "head": None, "entries": {}}
+        return _filesystem_snapshot(repo)
     _, head = _git(repo, "rev-parse", "HEAD")
     rc_s, status = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     entries: dict[str, dict[str, Any]] = {}
@@ -55,12 +120,9 @@ def git_snapshot(repo: Path) -> dict[str, Any]:
             if status_code[0] in ("R", "C"):
                 i += 1  # skip rename source path
             if path:
-                fp = repo / path
-                entries[path] = {
-                    "status": status_code,
-                    "exists": fp.is_file(),
-                    "hash": file_sha256(fp) if fp.is_file() else None,
-                }
+                entry = _entry_of(repo, path, status_code)
+                if entry is not None:
+                    entries[path] = entry
             i += 1
     return {"is_git": True, "head": head.strip() or None, "entries": entries}
 
@@ -73,10 +135,11 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
     deleted: set[str] = set()
     all_paths = set(base_entries) | set(cur_entries)
     for path in sorted(all_paths):
+        if not _safe_rel(path):
+            continue
         b = base_entries.get(path)
         c = cur_entries.get(path)
         if b is None and c is not None:
-            # tracked clean before, now dirty → modified; untracked new → added
             rc, _ = _git(repo, "cat-file", "-e", f"HEAD:{path}")
             if rc == 0:
                 modified.add(path)
@@ -84,15 +147,14 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
                 added.add(path)
         elif b is not None and c is None:
             fp = repo / path
-            if fp.is_file():
-                # was dirty at baseline and now clean (reverted/committed)
+            if fp.is_symlink() or fp.is_file():
                 if baseline.get("head") != current.get("head"):
                     continue
                 modified.add(path)
             else:
                 deleted.add(path)
         elif b is not None and c is not None:
-            if b.get("hash") != c.get("hash") or b.get("exists") != c.get("exists"):
+            if b.get("hash") != c.get("hash") or b.get("exists") != c.get("exists") or b.get("symlink") != c.get("symlink"):
                 modified.add(path)
             elif b.get("status") != c.get("status") and b.get("hash") is None:
                 modified.add(path)
@@ -107,6 +169,8 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
                 if len(parts) < 2:
                     continue
                 code, path = parts[0], parts[-1]
+                if not _safe_rel(path):
+                    continue
                 if code.startswith("A"):
                     added.add(path)
                     modified.discard(path)
@@ -146,39 +210,94 @@ def changes_summary(changes: dict[str, Any]) -> str:
     return "；".join(parts) if parts else "无代码改动"
 
 
+def safe_read_text(repo: Path, rel: str, limit: int = 1500) -> tuple[str | None, str]:
+    """只在项目根内读取普通文件；拒绝绝对路径、`..`、符号链接与逃逸路径。"""
+    if not _safe_rel(rel):
+        return None, "非法路径"
+    fp = repo / rel
+    try:
+        if fp.is_symlink():
+            return None, "符号链接，跳过读取"
+        root = repo.resolve()
+        resolved = fp.resolve()
+        if not resolved.is_relative_to(root):
+            return None, "路径逃出项目目录，跳过读取"
+        if not fp.is_file():
+            return None, "非普通文件，跳过读取"
+        return fp.read_text(encoding="utf-8", errors="replace")[:limit], ""
+    except Exception as exc:
+        return None, f"读取失败: {exc}"
+
+
 def diff_evidence_text(repo: Path, changes: dict[str, Any]) -> str:
     chunks: list[str] = []
-    tracked = [p for p in (changes.get("modified") or []) + (changes.get("deleted") or [])]
+    tracked = [p for p in (changes.get("modified") or []) + (changes.get("deleted") or []) if _safe_rel(p)]
     if tracked:
         rc, out = _git(repo, "diff", "-U2", "--", *tracked)
         if rc == 0 and out.strip():
             chunks.append("已跟踪文件差异:\n" + out)
     for path in changes.get("added") or []:
-        fp = repo / path
-        try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
-            chunks.append(f"新增文件 {path}:\n{text[:1500]}")
-        except Exception:
-            chunks.append(f"新增文件 {path}: (无法读取)")
+        if not _safe_rel(path):
+            chunks.append(f"新增文件 {path}: (非法路径，跳过)")
+            continue
+        text, reason = safe_read_text(repo, path, 1500)
+        if text is None:
+            chunks.append(f"新增文件 {path}: ({reason})")
+        else:
+            chunks.append(f"新增文件 {path}:\n{text}")
     if changes.get("committed_diff"):
         chunks.append("任务期间提交差异:\n" + str(changes["committed_diff"]))
     text = "\n\n".join(chunks)
     return text[:MAX_DIFF_CHARS]
 
 
+def _copy_isolated(project: Path, dest: Path) -> None:
+    def ignore(directory: str, names: list[str]) -> list[str]:
+        base = Path(directory)
+        ignored: list[str] = []
+        for name in names:
+            if name in IGNORED_DIRS:
+                ignored.append(name)
+                continue
+            if (base / name).is_symlink():
+                ignored.append(name)
+        return ignored
+
+    shutil.copytree(project, dest, ignore=ignore, symlinks=False)
+
+
 def run_verify(project: Path, command: str | None, timeout_sec: int = 120) -> dict[str, Any]:
+    """在项目副本（临时目录）里执行快验：不修改真实工作树，执行后清理副本。"""
     if not command:
-        return {"command": None, "ran": False, "exit_code": None, "output": "", "note": "未配置验证命令"}
+        return {"command": None, "ran": False, "exit_code": None, "output": "", "note": "未配置验证命令", "isolated": True}
+    temp_root = Path(tempfile.mkdtemp(prefix="adp-verify-"))
+    work = temp_root / "work"
     started = time.time()
     try:
-        proc = subprocess.run(command, shell=True, cwd=str(project), capture_output=True, text=True, timeout=timeout_sec)
+        _copy_isolated(project, work)
+        tmpdir = temp_root / "tmp"
+        tmpdir.mkdir(exist_ok=True)
+        env = dict(os.environ, TMPDIR=str(tmpdir), TMP=str(tmpdir), TEMP=str(tmpdir))
+        proc = subprocess.run(command, shell=True, cwd=str(work), capture_output=True, text=True,
+                              timeout=timeout_sec, env=env)
         output = (proc.stdout + proc.stderr).strip()
         return {
             "command": command, "ran": True, "exit_code": proc.returncode,
             "output": output[-MAX_OUTPUT_CHARS:], "duration_sec": round(time.time() - started, 2),
+            "isolated": True, "workdir": "temp-copy",
         }
     except subprocess.TimeoutExpired:
-        return {"command": command, "ran": True, "exit_code": None, "output": "TIMEOUT", "duration_sec": timeout_sec}
+        return {"command": command, "ran": True, "exit_code": None, "output": "TIMEOUT",
+                "duration_sec": timeout_sec, "isolated": True}
+    except Exception as exc:
+        return {"command": command, "ran": False, "exit_code": None, "output": f"验证隔离执行失败: {exc}",
+                "duration_sec": round(time.time() - started, 2), "isolated": True}
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def verification_passed(verification: dict[str, Any] | None) -> bool:
+    return bool(verification and verification.get("ran") is True and verification.get("exit_code") == 0)
 
 
 def parse_review_verdict(text: str) -> tuple[str | None, str]:

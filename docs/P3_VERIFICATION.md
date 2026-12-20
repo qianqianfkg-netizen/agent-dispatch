@@ -1,38 +1,50 @@
-# P3 报告：Bug 修复、独立审查与自动返工
+# P3 报告：Bug 修复、独立审查与自动返工（含 NEEDS_CHANGES 整改）
 
-日期：2026-12-20 · 状态：**P3 调度编排与异常暂停验收通过（确定性 fake Pi + 隔离 git 夹具；真实 Pi 仅验证只读/技能参数可加载）**
+日期：2026-12-20 · 状态：**P3 整改完成，待复审**（确定性测试 13/13 + P2 回归 4/4 + 真实 Pi 隔离全流程通过）
 
 ## 一、交付内容
 
 - `src/agent_dispatch/p3_helpers.py`：
-  - `git_snapshot` / `git_delta`：派活前记录仓库 HEAD 与已脏/未跟踪文件指纹；完成后计算本任务新增/修改/删除文件（含未跟踪文件），排除派活前就存在且未变化的用户原有工作。
-  - `run_verify`：按任务 `verify_command` 在项目目录执行受限快验并保留命令、退出码、输出尾部（截断）。
-  - `skill_info`：记录 Skill 路径、存在性与 sha256；`parse_review_verdict` 解析 `REVIEW_VERDICT:`。
+  - `git_snapshot` / `git_delta`：派活前记录仓库基线（Git 或非 Git 目录文件快照），完成后只算本任务新增/修改/删除（含未跟踪），排除派活前就存在且未变化的用户原有工作；**符号链接只记录链接目标文本，不读取/哈希项目外目标**；拒绝绝对路径与 `..`。
+  - `run_verify`：**隔离快验**——把项目复制到 `/tmp/adp-verify-*` 临时副本（忽略 `.git`/依赖缓存/符号链接），在副本内用独立 `TMPDIR` 执行 `verify_command`，结束后清理；绝不污染真实工作树。
+  - `safe_read_text` / `diff_evidence_text`：新增文件证据只在项目根内读取普通文件；符号链接/逃逸路径返回占位说明，不读内容。`verification_passed` 统一判定（必须 `ran && exit_code==0`）。
 - `src/agent_dispatch/p3_scheduler.py`（`P3Scheduler`，MCP server 使用该类）：
-  - 任务 `task_type=bugfix` 时：B1 启动参数真实追加 `--skill <oil-bug-fix/SKILL.md>`（记录 sha256 与 `skills_loaded`），提示词补充复现/根因/同类影响/修复前后证据/回归检查要求；无法复现须说明依据与不确定性。
-  - B1 完成后：计算基线差异与改动文件清单；有代码改动时启动 B2 全新只读会话（`--tools read,grep,find,ls --no-mcp --skill <oil-code-review/SKILL.md>`，不带 `--session`，不继承 B1 聊天），只给原始需求、允许范围、真实改动、验证证据；审查前后对比 git 快照确认工作树未被 B2 改写。
-  - 审查结论三态：`PASS` → 汇总最终简报（A 只收简报）；`NEEDS_CHANGES` → 默认把问题（位置/影响/证据/验证办法）打回 B1 原 Pi 会话（`--session` 续接、同 Provider/模型）修复并重测，之后新建全新 B2 会话复审相关改动与关联风险；`CANNOT_VERIFY`/无 verdict/中断/改写工作树/技能缺失 → 暂停交 A 决策。
-  - 两轮/无进展保护：返工后改动指纹与问题签名不变即暂停（`review_no_progress`）；最多 2 轮返工；不无限循环；B1/B2 不会互相触发下游审查。
-  - 纯调研无代码改动：不启动代码审查，直接完成。
-- `tests/fake_pi.py`：增加 P3 脚本化行为（B1 写入/返工步骤、B2 审查结论序列、退出无终态模拟中断），旧 P2 行为保持兼容。
-- `tests/test_p3_scheduler.py`：隔离 git 夹具（含预先存在的用户未跟踪文件）验收。
+  - **普通开发任务也审查**：所有任务派活前记录基线与 sha256 审查 Skill；`task_type ∈ {bugfix,bug_fix,bug}` 额外通过 `--skill` 加载 `oil-bug-fix` 并记录 sha256/报告要求；任意任务只要有代码改动就走隔离快验 + 独立只读 B2 审查，纯调研无代码改动才跳过。
+  - **快验失败禁止放行**：有代码改动但未配置/未运行快验 → 暂停 `verification_missing`；`exit_code != 0` → 暂停 `verification_failed`（不启动审查）；B2 返回 `PASS` 及 `_finalize` 前再次复核快验通过，绝不把失败快验标成完成。
+  - **独立审查**：B2 全新只读会话（`--tools read,grep,find,ls --no-mcp --skill oil-code-review`，无 `--session`），只给原始需求、允许范围、真实改动、验证证据；逐条核对验收标准（任一未满足或任务说明冲突必须 `NEEDS_CHANGES`，不得豁免）；审查前后比对 git 快照确认工作树未被改写；审查会话号不得缺失、不得等于 B1 或此前审查会话。
+  - **会话身份校验**：续接（返工/切 Provider）必须带原会话号并核对 `get_state` 返回的 sessionId，缺失或不一致直接失败（不静默新开会话）；B2 每次独立新会话。
+  - **自动返工与复审**：`NEEDS_CHANGES` 默认打回 B1 原会话（`--session`、同 Provider/模型），允许按审查问题修改验收所需文件；返工后重算改动、隔离快验、再开全新 B2 复审；两轮无进展/同问题无新证据暂停。
+  - **暂停决策可用**：`verification_failed` 提供 `retry_verification`、`stop_task`；`review_interrupted`/`review_unparseable_verdict`/`review_cannot_verify`/`review_session_not_independent` 提供 `retry_review`、`stop_task`；`review_no_progress` 提供 `continue_rework`、`stop_task`；均真实生效。
+- `tests/fake_pi.py`：支持 P3 脚本化 B1 步骤/符号链接、B2 审查结论序列、退出无终态、固定/篡改续接会话号等反向场景；兼容 P2。
+- `tests/test_p2_scheduler.py` / `tests/test_p3_scheduler.py`：保留并适配原有回归，新增反向测试。
 
 ## 二、验收证据
 
-命令：`/Users/qianqian/.local/bin/python3.12 tests/test_p3_scheduler.py`（结果 **4/4 通过**，约 7.5s）；回归 `python3.12 tests/test_p2_scheduler.py` **4/4 通过**。
+### 1) 确定性测试（隔离 `/tmp`，无网络）
 
-| 用例 | 验收覆盖 |
-|---|---|
-| `bugfix_review_bounce_rework_pass_and_brief` | 隔离 bug 夹具：B1 初次修复写入 `src/app.py`（带 `--skill oil-bug-fix`，sha256 已记录）；快验运行 exit=0；B2 全新只读会话发现遗漏返回 `NEEDS_CHANGES`（`--tools read,grep,find,ls`、`--no-mcp`、`--skill oil-code-review`、无 `--session`）；调度器自动打回 B1 原会话（`--session` 与 B1 会话一致、模型不变），B1 返工补充 `src/edge.py`；B2 再次全新会话复审返回 `PASS`；改动清单只含 `modified: src/app.py`、`added: src/edge.py`，不含预先存在的 `user-note.txt`；两次 B2 会话均独立且与 B1 不同；两次 `worktree_unchanged=true`；最终 `final_brief` 含审查轮次/返工次数/改动/验证；A 仅在完成时收到最终简报 |
-| `review_interrupted_pauses` | B2 审查进程无终态退出 → `blocked_needs_decision`，`decision.reason=review_interrupted`，`review_history` 标记 `INTERRUPTED`，不继续返工（只启动 B1 + 中断审查） |
-| `two_rounds_no_progress_pauses` | B2 连续两轮同一问题 `NEEDS_CHANGES`，B1 返工无改动（改动指纹不变）→ 第二轮即暂停 `review_no_progress`，返工 1 轮、审查 2 轮，不再循环（启动总数受限） |
-| `pure_research_without_code_changes_skips_review` | 纯调研无代码改动 → 不启动 B2（仅 1 次 B1 启动），直接完成并返回结论 |
+- `python3.12 tests/test_p2_scheduler.py`：**4/4 通过**（原有 P2 回归保留，适配 P3 审查：验证命令 `true` + 审查 PASS 夹具）。
+- `python3.12 tests/test_p3_scheduler.py`：**13/13 通过**，含 6 类整改反向用例：
 
-真实 Pi 参数可加载冒烟（不调用模型、不产生费用）：`pi --mode rpc --no-session --provider workbuddy-global --model deepseek-v4.1-flash --tools read,grep,find,ls --no-mcp --skill <oil-code-review/SKILL.md>` 与带 `--skill oil-bug-fix` 的 RPC `get_state` 均成功返回；证明真实 Pi 接受只读审查与技能参数。
+| 整改问题 | 正向/反向测试 | 断言要点 |
+|---|---|---|
+| 快验失败仍放行 | `test_verify_failure_blocks_pass_and_retry_decision_works`、`test_missing_verify_blocks_dev_changes` | 快验 exit=1 → `blocked_needs_decision/verification_failed`，不启动 B2（仅 1 次 B1 启动）；无验证命令 → `verification_missing` 不放行；`retry_verification` 在条件满足后重跑并完成；`stop_task` 变为 cancelled |
+| 验证隔离 | `test_verify_runs_in_isolated_copy` | 验证命令在副本写 `verify-artifact.txt`，真实项目目录无该文件；`verification.isolated=true` |
+| 普通开发任务漏审 | `test_general_dev_task_with_code_changes_gets_reviewed` | `task_type=general` 有代码改动也启动 B2（2 次启动 = B1+B2），返回 `review_history PASS` 与 `final_brief` |
+| 越界读取 | `test_symlink_outside_not_read_into_review` | 项目内符号链接指向项目外 secret 文件；审查提示词含「符号链接，跳过读取」「不得读取项目外路径」，不含 secret 内容 |
+| 暂停决策失效 | `test_verify_failure_blocks_pass_and_retry_decision_works`、`test_missing_verify_blocks_dev_changes`、`test_review_interrupted_retry_decision_works`、`test_no_progress_continue_rework_decision_works` | pause options 真实可执行：`retry_verification`、`stop_task`、`retry_review`、`continue_rework` 均按预期改变状态并完成 |
+| 会话身份校验 | `test_review_session_must_be_independent`、`test_resume_session_mismatch_fails_without_silent_new_session` | B2 复用 B1/固定同一会话号 → `blocked_needs_decision/review_session_not_independent` 且标记 `SESSION_INVALID`；B1 返工续接返回不同 sessionId → `failed` 且错误含「会话身份不一致」，不静默新开会话、不继续复审 |
+
+原有 P3 正向用例（审查发现遗漏→打回→返工→复审通过、工作树未被 B2 改写、B2 会话独立、中断暂停、两轮无进展暂停、纯调研不审查、`--skill` 与 sha256 记录）全部保留通过。
+
+### 2) 真实 Pi 隔离环境全流程验收（2026-12-20）
+
+- 隔离：项目 `/tmp/adp3-live5/project`（git 夹具，预置未跟踪 `user-note.txt`）；会话 `/tmp/adp3-live5/sessions`；`WORKBUDDY_PLUGIN_DATA_DIR=/tmp/adp3-live5/hub-data`（仅软链真实 auth 文件，无账号池副本）；正式加载自维护仓 Hub（`aa9f2d8`）；MCP `agent_dispatch` 一次 `dispatch`（`task_type=bugfix`、`model=deepseek-v4.1-flash`、隔离 `verify_command`：断言 `add(2,3)==5` + `python3 -m unittest discover -s tests -q`）。
+- 结果（任务 `p2-9e5ade35`）：`status=completed`，`review_verdict=PASS`，`rework_rounds=1`；`review_history` 两轮：`NEEDS_CHANGES`（真实 B2 指出缺少验收要求的 `tests/test_add.py` 与 0 tests 假通过）→ B1 原会话返工（同一 session `01a2928a-f482-73b3-a167-6519714d5263`）新增 `tests/test_add.py` → 全新 B2 复审 `PASS`（审查会话 `01a2928b-5e3c-71a4-b12e-a4f860d52794`、`01a2928b-dc97-7721-bcd2-5c6cbe3895be`，均独立于 B1 且互不相同；两次 `worktree_unchanged=true`）；改动：`modified: src/app.py`、`added: tests/test_add.py`，不含 `user-note.txt`；`verification.exit_code=0`、`isolated=true`；`final_brief` 完整。
+- 真实模型调用仅使用现有已授权的 `workbuddy-global/deepseek-v4.1-flash`（未启用任何付费渠道，未产生额外付费）；未修改真实账号池。
+- 证据文件：[p3/live-task.json](p3/live-task.json)、[p3/live-output.txt](p3/live-output.txt)（全流程）；辅助记录：[p3/live-pass-single-round.txt](p3/live-pass-single-round.txt)（单轮通过夹具）、[p3/live-question-conflict-pause.txt](p3/live-question-conflict-pause.txt)（冲突夹具触发真实问答/暂停演练）。
 
 ## 三、未验证项 / 交接备注
 
-- 真实模型对 `oil-bug-fix` / `oil-code-review` 的文字执行质量未做端到端 live 评定（避免不可控的长对话/额度消耗；编排层已由确定性夹具覆盖）；真实审查回复若缺少 `REVIEW_VERDICT:` 行会被暂停（`review_unparseable_verdict`），不会误报通过。
-- P3 自动审查仅对 `task_type ∈ {bugfix, bug_fix, bug}` 自动启用；其他任务类型可后续按需扩展为「有代码改动即审查」。
-- B2 只读由工具集 `read,grep,find,ls --no-mcp` 限制 + 审查前后 git 快照比对双保险；若 B2 期间工作树被外部改动同样会暂停（`review_mutated_worktree`）。
-- 未做 P4 的审批/长任务超时/离线通知与 P5 的 DSH/跨宿主接管/成本统计。
+- 真实 Pi 审查文字质量仍是模型输出，可能因措辞/模型变化不同；编排层对 `REVIEW_VERDICT` 缺失/冲突/中断/会话无效均有暂停与反向测试兜底。
+- 真实 Pi 全流程只做了 1 次成功返工闭环（NEEDS_CHANGES→返工→PASS）；两轮无进展/中断/会话身份篡改等边界由确定性 fake Pi 反向测试覆盖。
+- 未进入 P4/P5（提问审批持久化、长任务/离线通知、DSH、跨宿主接管、成本统计）。

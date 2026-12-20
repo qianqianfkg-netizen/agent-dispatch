@@ -168,13 +168,14 @@ class P2SchedulerTests(P2TestBase):
         self.set_scenario({
             "write_file": str(self.project / "write-target.txt"),
             "providers": {"workbuddy": {"behavior": "success", "final_text": "任务完成 P2"}},
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
         })
         client = McpClient(self.env, self.state_dir, self.config_path)
         try:
             snap = client.call({
                 "action": "dispatch", "project": str(self.project),
                 "user_request": "请写文件并完成任务", "acceptance": ["write-target.txt 有一行 write"],
-                "model": "deepseek-v4.1-flash",
+                "model": "deepseek-v4.1-flash", "verify_command": "true",
             })
             self.assertNotEqual(snap.get("status"), "failed", snap)
             task_id = snap["task_id"]
@@ -186,9 +187,11 @@ class P2SchedulerTests(P2TestBase):
             self.assertEqual(snap["result"], "任务完成 P2")
             self.assertTrue(snap["session_id"])
             starts = self.fake_starts()
-            self.assertEqual(len(starts), 1, "A 只派一次，第一家不可用不应启动 Pi")
-            self.assertEqual(starts[0]["provider"], "workbuddy")
-            self.assertEqual(starts[0]["model"], "deepseek-v4.1-flash")
+            b1_starts = [s for s in starts if "--tools" not in s["argv"]]
+            self.assertEqual(len(b1_starts), 1, "A 只派一次，第一家不可用不应启动 Pi")
+            self.assertEqual(b1_starts[0]["provider"], "workbuddy")
+            self.assertEqual(b1_starts[0]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(len(starts), 2, "B1 + 独立只读审查（P3）")
             target = self.project / "write-target.txt"
             self.assertEqual(target.read_text(encoding="utf-8").splitlines(), ["write"])
             self.assertEqual(len(list(self.state_dir.glob("*.json"))), 1)
@@ -203,13 +206,14 @@ class P2SchedulerTests(P2TestBase):
                 "workbuddy-global": {"behavior": "write_then_fail"},
                 "workbuddy": {"behavior": "success", "final_text": "续接完成"},
             },
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
         })
         client = McpClient(self.env, self.state_dir, self.config_path)
         try:
             snap = client.call({
                 "action": "dispatch", "project": str(self.project),
                 "user_request": "原任务：写文件并完成", "acceptance": ["write-target.txt 有一行 write"],
-                "model": "deepseek-v4.1-flash",
+                "model": "deepseek-v4.1-flash", "verify_command": "true",
             })
             task_id = snap["task_id"]
             snap = self.wait_until(client, task_id)
@@ -226,15 +230,19 @@ class P2SchedulerTests(P2TestBase):
             self.assertEqual(trail["session_id"], snap["session_id"])
             self.assertEqual(snap["last_successful_operation"]["tool"], "write")
             starts = self.fake_starts()
-            self.assertEqual(len(starts), 2, "只应尝试两家 Provider，不能循环重试")
-            self.assertEqual(starts[0]["provider"], "workbuddy-global")
-            self.assertIsNone(starts[0]["session"])
-            self.assertEqual(starts[1]["provider"], "workbuddy")
-            self.assertEqual(starts[1]["session"], snap["session_id"], "切 Provider 必须续接原 Pi 会话")
-            self.assertEqual(starts[1]["model"], "deepseek-v4.1-flash", "实际模型保持不变")
-            self.assertEqual(starts[0]["model"], "deepseek-v4.1-flash")
+            b1_starts = [s for s in starts if "--tools" not in s["argv"]]
+            self.assertEqual(len(b1_starts), 2, "只应尝试两家 Provider，不能循环重试")
+            self.assertEqual(b1_starts[0]["provider"], "workbuddy-global")
+            self.assertIsNone(b1_starts[0]["session"])
+            self.assertEqual(b1_starts[1]["provider"], "workbuddy")
+            self.assertEqual(b1_starts[1]["session"], snap["session_id"], "切 Provider 必须续接原 Pi 会话")
+            self.assertEqual(b1_starts[1]["model"], "deepseek-v4.1-flash", "实际模型保持不变")
+            self.assertEqual(b1_starts[0]["model"], "deepseek-v4.1-flash")
+            review_starts = [s for s in starts if "--tools" in s["argv"]]
+            self.assertEqual(len(review_starts), 1)
+            self.assertNotIn("--session", review_starts[0]["argv"])
             prompts = self.fake_prompts()
-            self.assertEqual(len(prompts), 2)
+            self.assertEqual(len(prompts), 3)
             self.assertIn("原任务：写文件并完成", prompts[0]["message"])
             self.assertIn("不要重复已完成的操作", prompts[1]["message"])
             self.assertNotIn("原任务：写文件并完成", prompts[1]["message"])

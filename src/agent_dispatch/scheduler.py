@@ -314,6 +314,7 @@ class Scheduler:
         return self._runtime.setdefault(task["id"], {
             "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
             "model_mismatch": None, "process_exited": False,
+            "session_expected": None, "session_mismatch": None,
         })
 
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
@@ -329,8 +330,15 @@ class Scheduler:
         args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *self._extra_pi_args(task)]
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
-        if resume and task.get("session_id"):
-            args.extend(["--session", task["session_id"]])
+        expected_session = task.get("session_id") if resume else None
+        if resume:
+            if not expected_session:
+                task["status"] = "failed"
+                task["current_step"] = "failed"
+                task["error"] = "无法续接：缺少原 Pi 会话号，不静默新开会话"
+                self._save(task)
+                return
+            args.extend(["--session", expected_session])
         task["current_provider"] = provider
         task["current_model"] = exact_model
         task["current_step"] = "running"
@@ -342,6 +350,7 @@ class Scheduler:
         self._runtime[task["id"]] = {
             "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
             "model_mismatch": None, "process_exited": False,
+            "session_expected": expected_session, "session_mismatch": None,
         }
         rpc.send({"id": "state", "type": "get_state"})
         rpc.send({"id": f"prompt-{task['id']}", "type": "prompt", "message": prompt})
@@ -366,8 +375,13 @@ class Scheduler:
                 data = rec.get("data") or {}
                 sid = data.get("sessionId") or data.get("session_id")
                 if sid:
-                    task["session_id"] = sid
-                    changed = True
+                    expected = rt.get("session_expected")
+                    if expected and sid != expected:
+                        rt["session_mismatch"] = {"expected": expected, "actual": sid}
+                        changed = True
+                    else:
+                        task["session_id"] = sid
+                        changed = True
             elif rtype == "message_end":
                 msg = rec.get("message") or {}
                 if msg.get("role") == "assistant":
@@ -416,6 +430,8 @@ class Scheduler:
             return "cancelled"
         if rt["model_mismatch"]:
             return "model_mismatch"
+        if rt.get("session_mismatch"):
+            return "session_mismatch"
         if rt["last_error"]:
             msg = str(rt["last_error"])
             if any(marker in msg for marker in ("可尝试 0/", "无可用账号", "POOL_UNAVAILABLE", "暂不可用（可尝试 0")):
@@ -441,6 +457,15 @@ class Scheduler:
         if kind == "model_mismatch":
             task["status"] = "failed"
             task["error"] = "实际 Provider/模型与要求的组合不一致，已停止（不静默换模型）"
+            task["current_step"] = "failed"
+            self._save(task)
+            return
+        if kind == "session_mismatch":
+            mismatch = self._runtime_of(task).get("session_mismatch") or {}
+            task["status"] = "failed"
+            task["error"] = (
+                f"续接会话身份不一致，已停止（期望 {mismatch.get('expected')}，实际 {mismatch.get('actual')}），不静默新开会话"
+            )
             task["current_step"] = "failed"
             self._save(task)
             return
