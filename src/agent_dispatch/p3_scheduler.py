@@ -50,6 +50,20 @@ class P3Scheduler(Scheduler):
     def _needs_bugfix_skill(self, task: dict[str, Any]) -> bool:
         return task.get("task_type") in BUGFIX_TYPES
 
+    def _pre_drive_check(self, task: dict[str, Any]) -> None:
+        if task.get("status") != "blocked_needs_decision":
+            return
+        decision = task.get("decision") or {}
+        if decision.get("reason") != "scope_expansion_required":
+            return
+        staging = self._staging.get(task["id"])
+        if staging is None:
+            error = self._ensure_workspace(task, allow_create=False)
+        else:
+            error = self._verify_isolation_integrity(task, staging)
+        if error is not None:
+            self._pause(task, "isolation_recovery_failed", error)
+
     # ------------------------------------------------------------------ hooks
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
         task["review_skill"] = h.skill_info(self.cfg.review_skill_path)
@@ -70,6 +84,102 @@ class P3Scheduler(Scheduler):
         task["max_rework_rounds"] = 2
         task["continue_rework_used"] = False
         task["rework_history"] = []
+
+    def _workspace_manifest(self, workdir: str | Path) -> dict[str, dict[str, str]]:
+        root = Path(workdir).resolve()
+        manifest: dict[str, dict[str, str]] = {}
+        if not root.is_dir():
+            return manifest
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(dirpath)
+            for name in list(dirnames):
+                p = base / name
+                if p.is_symlink():
+                    rel = str(p.relative_to(root))
+                    try:
+                        target = os.readlink(p)
+                    except OSError:
+                        target = "<unreadable>"
+                    manifest[rel] = {"kind": "symlink",
+                                     "hash": hashlib.sha256(("symlink:" + target).encode("utf-8")).hexdigest()}
+                    dirnames.remove(name)
+            for name in filenames:
+                p = base / name
+                rel = str(p.relative_to(root))
+                try:
+                    if p.is_symlink():
+                        target = os.readlink(p)
+                        manifest[rel] = {"kind": "symlink",
+                                         "hash": hashlib.sha256(("symlink:" + target).encode("utf-8")).hexdigest()}
+                    elif p.is_file():
+                        digest = hashlib.sha256()
+                        with open(p, "rb") as fh:
+                            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                        manifest[rel] = {"kind": "file", "hash": digest.hexdigest()}
+                    else:
+                        manifest[rel] = {"kind": "other", "hash": ""}
+                except OSError:
+                    manifest[rel] = {"kind": "unreadable", "hash": ""}
+        return manifest
+
+    def _baseline_cache_digest(self, cache: dict[str, bytes]) -> str:
+        items = [{"rel": rel, "sha256": hashlib.sha256(content).hexdigest()}
+                 for rel, content in sorted(cache.items())]
+        return hashlib.sha256(json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _baseline_cache_entries_error(self, staging: dict[str, Any], cache: dict[str, bytes]) -> str | None:
+        entries = (staging.get("baseline") or {}).get("entries") or {}
+        for rel, content in cache.items():
+            if not evidence.safe_rel(rel) or evidence.sensitive_path(rel):
+                return f"基线缓存包含非法路径: {rel}"
+            entry = entries.get(rel)
+            if entry is not None and entry.get("exists") and not entry.get("symlink"):
+                expected = entry.get("hash")
+                if expected and hashlib.sha256(content).hexdigest() != expected:
+                    return f"基线缓存内容与基线快照不一致: {rel}"
+        return None
+
+    def _verify_baseline_cache(self, task: dict[str, Any], staging: dict[str, Any]) -> str | None:
+        expected_digest = staging.get("baseline_cache_digest")
+        if not isinstance(expected_digest, str) or not expected_digest:
+            return "基线缓存缺少完整性校验信息，无法安全继续"
+        cache = self._baselines.get(task["id"])
+        if cache is None:
+            return "基线缓存缺失，无法安全继续"
+        if self._baseline_cache_digest(cache) != expected_digest:
+            return "基线缓存内容损坏（内存校验失败）"
+        workroot = self.cfg.state_dir / "work" / task["id"]
+        path = workroot / "baseline_cache.json"
+        if not path.is_file():
+            return "基线缓存文件缺失，无法安全继续"
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("格式错误")
+            disk_cache: dict[str, bytes] = {}
+            for rel, encoded in raw.items():
+                if not isinstance(rel, str) or not isinstance(encoded, str):
+                    raise ValueError("格式错误")
+                disk_cache[rel] = base64.b64decode(encoded.encode("ascii"), validate=True)
+        except Exception:
+            return "基线缓存文件损坏（格式或编码无效）"
+        if self._baseline_cache_digest(disk_cache) != expected_digest:
+            return "基线缓存文件内容损坏（完整性校验失败）"
+        return self._baseline_cache_entries_error(staging, cache)
+
+    def _verify_isolation_integrity(self, task: dict[str, Any], staging: dict[str, Any]) -> str | None:
+        error = self._verify_baseline_cache(task, staging)
+        if error:
+            return error
+        pending = staging.get("pending_manifest")
+        if pending is not None:
+            if not isinstance(pending, dict):
+                return "待审批文件指纹损坏，无法恢复"
+            current = self._workspace_manifest(Path(staging["workdir"]))
+            if current != pending:
+                return "隔离工作副本与待审批指纹不一致（文件缺失或被修改），禁止写回"
+        return None
 
     def _persist_baseline_cache(self, task: dict[str, Any]) -> None:
         workroot = self.cfg.state_dir / "work" / task["id"]
@@ -97,6 +207,8 @@ class P3Scheduler(Scheduler):
             "schema": 1, "task_id": task["id"], "workdir": staging["workdir"],
             "baseline": staging["baseline"], "touched": sorted(staging.get("touched") or []),
             "applied": staging.get("applied") or {},
+            "pending_manifest": staging.get("pending_manifest"),
+            "baseline_cache_digest": staging.get("baseline_cache_digest"),
             "updated_at": _now(),
         }
         path = workroot / "staging.json"
@@ -144,7 +256,21 @@ class P3Scheduler(Scheduler):
                 cache[rel] = base64.b64decode(encoded.encode("ascii"), validate=True)
         except Exception as exc:
             return None, f"基线缓存损坏，无法恢复: {exc}"
-        self._baselines[task["id"]] = cache
+        expected_digest = meta.get("baseline_cache_digest")
+        if not isinstance(expected_digest, str) or not expected_digest:
+            return None, "基线缓存缺少完整性校验信息，无法恢复"
+        if self._baseline_cache_digest(cache) != expected_digest:
+            return None, "基线缓存内容损坏（完整性校验失败），无法恢复"
+        cache_error = self._baseline_cache_entries_error({"baseline": baseline}, cache)
+        if cache_error:
+            return None, f"{cache_error}，无法恢复"
+        pending = meta.get("pending_manifest")
+        if pending is not None:
+            if not isinstance(pending, dict):
+                return None, "待审批文件指纹损坏，无法恢复"
+            if self._workspace_manifest(workdir) != pending:
+                return None, "隔离工作副本与待审批指纹不一致（文件缺失或被修改），无法恢复"
+        pending_manifest = pending if isinstance(pending, dict) else None
         applied = meta.get("applied")
         if not isinstance(applied, dict):
             applied = {}
@@ -152,7 +278,10 @@ class P3Scheduler(Scheduler):
             "workdir": str(workdir), "baseline": baseline,
             "touched": {p for p in (meta.get("touched") or []) if isinstance(p, str)},
             "applied": {k: v for k, v in applied.items() if isinstance(k, str) and isinstance(v, dict)},
+            "pending_manifest": pending_manifest,
+            "baseline_cache_digest": expected_digest,
         }
+        self._baselines[task["id"]] = cache
         self._staging[task["id"]] = staging
         task["executor_workdir"] = str(workdir)
         return staging, None
@@ -175,8 +304,11 @@ class P3Scheduler(Scheduler):
         h._copy_isolated(project, workdir)
         staging_baseline = h.git_snapshot(workdir)
         task["executor_workdir"] = str(workdir)
+        cache = self._baselines.get(task["id"]) or {}
         self._staging[task["id"]] = {
             "workdir": str(workdir), "baseline": staging_baseline, "touched": set(), "applied": {},
+            "pending_manifest": None,
+            "baseline_cache_digest": self._baseline_cache_digest(cache),
         }
         self._persist_baseline_cache(task)
         self._persist_staging(task)
@@ -381,6 +513,11 @@ class P3Scheduler(Scheduler):
         if staging is None:
             self._pause(task, "isolation_recovery_failed", "隔离工作副本不可用，无法继续")
             return
+        integrity_error = self._verify_isolation_integrity(task, staging)
+        if integrity_error is not None:
+            self._save(task)
+            self._pause(task, "isolation_recovery_failed", integrity_error)
+            return
 
         def record_rework(delta: dict[str, Any]) -> None:
             if task.get("p3_stage") == "reworking" and task.get("rework_history"):
@@ -426,37 +563,53 @@ class P3Scheduler(Scheduler):
                 return
             touched = set(staging.get("touched") or set()) | changed_paths
             if touched:
-                # 写回真实项目前重新获取仓库锁，并校验目标文件未被其他任务/用户改动
-                lock_error = self._acquire_write_lock(task)
-                if lock_error is not None:
+                # 写回前与跨进程取消互斥；重新校验隔离副本/基线指纹，再获取仓库锁并做冲突检查
+                with self._task_guard(task["id"]):
+                    if self._cancelled_on_disk(task):
+                        return
+                    lock_error = self._acquire_write_lock(task)
+                    if lock_error is not None:
+                        task["changes"] = staged_changes
+                        record_rework(staged_changes)
+                        task["p3_stage"] = "reviewing"
+                        task["status"] = "reviewing"
+                        task["current_step"] = "reviewing"
+                        self._save(task)
+                        self._pause(task, "repo_locked", lock_error)
+                        return
+                    conflicts: list[str] = []
+                    integrity_failure: str | None = None
+                    try:
+                        integrity_failure = self._verify_isolation_integrity(task, staging)
+                        if integrity_failure is None:
+                            conflicts = self._writeback_conflicts(task, staging, touched)
+                        if integrity_failure is None and not conflicts:
+                            self._sync_staging_to_project(task, staging, touched)
+                            workdir = Path(staging["workdir"])
+                            applied = staging.setdefault("applied", {})
+                            for rel in touched:
+                                if not evidence.safe_rel(rel):
+                                    continue
+                                entry = h._entry_of(workdir, rel, "")
+                                applied[rel] = {
+                                    "exists": bool(entry and entry.get("exists")),
+                                    "symlink": bool(entry and entry.get("symlink")),
+                                    "hash": (entry or {}).get("hash"),
+                                }
+                            staging["touched"] = touched
+                            staging["pending_manifest"] = None
+                            self._persist_staging(task, staging)
+                    finally:
+                        self._release_write_lock(task)
+                if integrity_failure is not None:
                     task["changes"] = staged_changes
                     record_rework(staged_changes)
                     task["p3_stage"] = "reviewing"
                     task["status"] = "reviewing"
                     task["current_step"] = "reviewing"
                     self._save(task)
-                    self._pause(task, "repo_locked", lock_error)
+                    self._pause(task, "isolation_recovery_failed", integrity_failure)
                     return
-                conflicts: list[str] = []
-                try:
-                    conflicts = self._writeback_conflicts(task, staging, touched)
-                    if not conflicts:
-                        self._sync_staging_to_project(task, staging, touched)
-                        workdir = Path(staging["workdir"])
-                        applied = staging.setdefault("applied", {})
-                        for rel in touched:
-                            if not evidence.safe_rel(rel):
-                                continue
-                            entry = h._entry_of(workdir, rel, "")
-                            applied[rel] = {
-                                "exists": bool(entry and entry.get("exists")),
-                                "symlink": bool(entry and entry.get("symlink")),
-                                "hash": (entry or {}).get("hash"),
-                            }
-                        staging["touched"] = touched
-                        self._persist_staging(task, staging)
-                finally:
-                    self._release_write_lock(task)
                 if conflicts:
                     task["changes"] = staged_changes
                     task["writeback_conflicts"] = conflicts
@@ -469,6 +622,8 @@ class P3Scheduler(Scheduler):
                                 f"写回前发现目标文件已被修改: {', '.join(conflicts)}",
                                 extra={"conflicts": conflicts})
                     return
+                if self._cancelled_on_disk(task):
+                    return
 
         current = h.git_snapshot(project)
         changes = h.git_delta(baseline, current, project)
@@ -478,6 +633,8 @@ class P3Scheduler(Scheduler):
         task["status"] = "reviewing"
         task["current_step"] = "reviewing"
         self._save(task)
+        if self._cancelled_on_disk(task):
+            return
         has_rework = task.get("rework_rounds", 0) > 0
 
         def verification_pause(verification: dict[str, Any]) -> None:
@@ -508,6 +665,8 @@ class P3Scheduler(Scheduler):
                 verification_pause(verification)
                 return
             self._save(task)
+            if self._cancelled_on_disk(task):
+                return
             if has_rework or task.get("had_code_changes"):
                 self._pause(task, "rework_no_changes",
                             "返工后相对基线无代码改动（可能恢复原始缺陷或撤销改动），不得标记完成")
@@ -557,6 +716,8 @@ class P3Scheduler(Scheduler):
             self._pause(task, "review_skill_missing", "oil-code-review Skill 缺失或不可读，无法启动独立审查")
             return
         self._save(task)
+        if self._cancelled_on_disk(task):
+            return
         self._run_review_round(task, project, changes)
 
     def _review_prompt(self, task: dict[str, Any], project: Path, changes: dict[str, Any],
@@ -788,6 +949,8 @@ class P3Scheduler(Scheduler):
 
     def _start_rework(self, task: dict[str, Any], provider: str, model: str, issues: str,
                       changes: dict[str, Any], verification: dict[str, Any]) -> None:
+        if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
+            return
         if not task.get("session_id"):
             self._pause(task, "session_missing", "缺少 B1 原会话号，无法续接返工")
             return
@@ -820,6 +983,12 @@ class P3Scheduler(Scheduler):
         task["status"] = "blocked_needs_decision"
         task["p3_stage"] = "paused"
         task["current_step"] = "blocked_needs_decision"
+        staging = self._staging.get(task["id"])
+        if reason == "scope_expansion_required" and staging is not None:
+            staging["pending_manifest"] = self._workspace_manifest(Path(staging["workdir"]))
+            self._persist_staging(task, staging)
+        if reason == "isolation_recovery_failed":
+            self._resolve_approval(task, "revoked", "隔离副本/基线完整性校验失败")
         options: list[dict[str, Any]] = []
         if reason in ("verification_failed", "verification_isolation_unavailable", "verification_unavailable"):
             options.append({"id": "retry_verification", "label": "重新执行快验", "description": "在隔离副本重新跑验证。"})
@@ -917,6 +1086,8 @@ class P3Scheduler(Scheduler):
         return super()._handle_decision(task, answer)
 
     def _finalize(self, task: dict[str, Any], verdict: str) -> None:
+        if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
+            return
         changes = task.get("changes") or {}
         verification = task.get("verification") or {}
         if verdict == "NO_CODE_CHANGES" and (task.get("rework_rounds", 0) > 0 or task.get("had_code_changes")):

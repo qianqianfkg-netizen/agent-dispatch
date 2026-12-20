@@ -7,6 +7,7 @@ inside this scheduler process (MCP server), one active RPC per task.
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -98,17 +100,20 @@ class PiRpc:
                 obj = json.loads(raw.decode("utf-8", "replace"))
             except Exception:
                 continue
+            if isinstance(obj, dict):
+                obj["_received_at"] = time.time()
             with self.lock:
                 self.records.append(obj)
 
-    def send(self, obj: dict[str, Any]) -> None:
+    def send(self, obj: dict[str, Any]) -> bool:
         if self.proc.stdin is None:
-            return
+            return False
         try:
             self.proc.stdin.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
             self.proc.stdin.flush()
+            return True
         except Exception:
-            pass
+            return False
 
     def snapshot(self, start: int) -> tuple[list[dict[str, Any]], int]:
         with self.lock:
@@ -181,6 +186,7 @@ class Scheduler:
         self._rpcs: dict[str, PiRpc] = {}
         self._runtime: dict[str, dict[str, Any]] = {}
         self._active_tasks: dict[str, dict[str, Any]] = {}
+        self._task_guard_depth: dict[str, int] = {}
         self._catalog_cache: dict[str, tuple[float, set[tuple[str, str]]]] = {}
         self._watch_lock = threading.RLock()
         self._watch_stop = threading.Event()
@@ -191,14 +197,61 @@ class Scheduler:
     def _task_path(self, task_id: str) -> Path:
         return self.cfg.state_dir / f"{task_id}.json"
 
-    def _save(self, task: dict[str, Any]) -> None:
+    @contextmanager
+    def _task_guard(self, task_id: str):
+        """跨进程任务级互斥锁（同进程可重入）。"""
         with self._watch_lock:
+            depth = self._task_guard_depth.get(task_id, 0)
+            if depth > 0:
+                self._task_guard_depth[task_id] = depth + 1
+                try:
+                    yield
+                finally:
+                    self._task_guard_depth[task_id] = depth
+                return
+            lock_dir = self.cfg.state_dir / "task_locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_dir / f"{task_id}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._task_guard_depth[task_id] = 1
+                try:
+                    yield
+                finally:
+                    self._task_guard_depth[task_id] = 0
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+            finally:
+                os.close(fd)
+
+    def _cancelled_on_disk(self, task: dict[str, Any]) -> bool:
+        disk = self._load_disk(task["id"])
+        if disk is not None and disk.get("status") == "cancelled":
+            task.clear()
+            task.update(disk)
             self._active_tasks[task["id"]] = task
-            task["updated_at"] = _now()
-            path = self._task_path(task["id"])
-            tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            return True
+        return False
+
+    def _save(self, task: dict[str, Any]) -> bool:
+        with self._watch_lock:
+            with self._task_guard(task["id"]):
+                # 其他进程已取消：禁止旧进程覆盖 cancelled 状态
+                disk = self._load_disk(task["id"])
+                if disk is not None and disk.get("status") == "cancelled" and task.get("status") != "cancelled":
+                    task.clear()
+                    task.update(disk)
+                    self._active_tasks[task["id"]] = task
+                    return False
+                self._active_tasks[task["id"]] = task
+                task["updated_at"] = _now()
+                path = self._task_path(task["id"])
+                tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, path)
+                return True
 
     def _load_disk(self, task_id: str) -> dict[str, Any] | None:
         path = self._task_path(task_id)
@@ -228,7 +281,7 @@ class Scheduler:
             "id", "status", "project", "model", "executor", "current_provider", "current_model",
             "actual_provider", "actual_model", "session_id", "result", "error", "question",
             "decision", "switch_trail", "last_successful_operation", "current_step",
-            "question_answer", "last_question_answer",
+            "question_answer", "last_question_answer", "question_send_failed",
             "acceptance", "user_request", "task_type", "allowed_scope", "created_at", "updated_at",
         )
         snap = {key: task.get(key) for key in fields if key in task}
@@ -663,6 +716,8 @@ class Scheduler:
             self._start_pi_locked(task, provider, exact_model, prompt, resume)
 
     def _start_pi_locked(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
+        if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
+            return
         skill_error = self._pre_start_skill_check(task)
         if skill_error is not None:
             if task.get("status") == "blocked_needs_decision":
@@ -736,6 +791,7 @@ class Scheduler:
         if rpc is None:
             return
         rt = self._runtime_of(task)
+        rt["pump_epoch"] = int(rt.get("pump_epoch") or 0) + 1
         records, rt["cursor"] = rpc.snapshot(rt["cursor"])
         if records:
             rt["last_event_at"] = time.time()
@@ -800,6 +856,8 @@ class Scheduler:
                     }
                     rt["failure_streak"] = 0
                     rt["last_failure_sig"] = None
+                    rt["last_failure_epoch"] = None
+                    rt["last_failure_observed_at"] = None
                 else:
                     self._note_tool_failure(task, rt, rec, info)
                 changed = True
@@ -852,11 +910,19 @@ class Scheduler:
             "tool": tool_name, "args": args, "error": error_excerpt, "changes_fp": changes_fp,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
         history = task.setdefault("failure_history", [])
-        if rt.get("last_failure_sig") == signature and int(rt.get("failure_streak") or 0) >= 1:
+        epoch = int(rt.get("pump_epoch") or 0)
+        observed_at = float(rec.get("_received_at") or time.time())
+        same_sig = rt.get("last_failure_sig") == signature
+        last_observed = rt.get("last_failure_observed_at")
+        close_in_time = (last_observed is not None and (observed_at - float(last_observed)) < 0.1)
+        # 失败事件间隔过短（尤其同一批读取）时，无法可靠区分各次执行时的代码状态：不累计连续无进展
+        if same_sig and not close_in_time and int(rt.get("failure_streak") or 0) >= 1:
             attempt = int(rt.get("failure_streak") or 0) + 1
         else:
             attempt = 1
         rt["last_failure_sig"] = signature
+        rt["last_failure_epoch"] = epoch
+        rt["last_failure_observed_at"] = observed_at
         rt["failure_streak"] = attempt
         history.append({
             "signature": signature, "tool": tool_name, "args_summary": args_summary,
@@ -1016,7 +1082,11 @@ class Scheduler:
         with self._watch_lock:
             self._drive_locked(task)
 
+    def _pre_drive_check(self, task: dict[str, Any]) -> None:
+        return
+
     def _drive_locked(self, task: dict[str, Any]) -> None:
+        self._pre_drive_check(task)
         for _ in range(20):
             self._pump(task)
             rt = self._runtime_of(task)
@@ -1121,17 +1191,19 @@ class Scheduler:
                     return self._snapshot(task)
             time.sleep(0.2)
 
-    def _mark_question_executor_lost(self, task: dict[str, Any], answer: str | None = None) -> None:
+    def _mark_question_executor_lost(self, task: dict[str, Any], answer: str | None = None,
+                                     detail: str | None = None) -> None:
         previous = task.get("decision")
         previous = previous if isinstance(previous, dict) else {}
         question = task.get("question") or previous.get("question")
         task["question"] = question
+        task["question_send_failed"] = detail is not None
         if answer is not None:
             task["question_answer"] = {"question": question, "answer": answer, "at": _now()}
         decision = previous if previous.get("reason") == "question_executor_lost" else {}
         task["decision"] = {
             "reason": "question_executor_lost",
-            "detail": "执行器在等待回答期间失联；已保留问题与回答，不会自动切换 Provider 或报告完成",
+            "detail": detail or "执行器在等待回答期间失联；已保留问题与回答，不会自动切换 Provider 或报告完成",
             "question": question,
             "answer": answer if answer is not None else decision.get("answer"),
             "options": [{"id": "stop_task", "label": "停止并交 A 处理"}],
@@ -1160,6 +1232,7 @@ class Scheduler:
                 if rpc is not None:
                     rpc.close(timeout=0.5)
                 self._release_write_lock(task)
+                self._save(task)
                 return self._snapshot(task)
             qid = task["question"]["id"]
             method = task["question"].get("method")
@@ -1168,7 +1241,16 @@ class Scheduler:
                            "confirmed": str(answer).lower() in ("true", "yes", "1", "ok")}
             else:
                 payload = {"type": "extension_ui_response", "id": qid, "value": answer}
-            rpc.send(payload)
+            sent = rpc.send(payload)
+            if not sent:
+                self._mark_question_executor_lost(
+                    task, answer,
+                    detail="回答发送失败：执行器接收通道已关闭或失联；已保留问题与回答，不自动切换 Provider 或报告完成")
+                self._rpcs.pop(task_id, None)
+                rpc.close(timeout=0.5)
+                self._release_write_lock(task)
+                self._save(task)
+                return self._snapshot(task)
             answered_question = task.get("question")
             task["question"] = None
             task["last_question_answer"] = {"question": answered_question, "answer": answer, "at": _now()}
@@ -1273,7 +1355,20 @@ class Scheduler:
 
     def _stop_task(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
         with self._watch_lock:
-            return self._stop_task_locked(task, reason, approval_status)
+            with self._task_guard(task["id"]):
+                disk = self._load_disk(task["id"])
+                if disk is not None:
+                    if disk.get("status") in ("completed", "failed", "cancelled"):
+                        if disk.get("status") != task.get("status") or disk.get("updated_at", 0) > task.get("updated_at", 0):
+                            task.clear()
+                            task.update(disk)
+                            self._active_tasks[task["id"]] = task
+                        return True
+                    if float(disk.get("updated_at") or 0) > float(task.get("updated_at") or 0):
+                        task.clear()
+                        task.update(disk)
+                        self._active_tasks[task["id"]] = task
+                return self._stop_task_locked(task, reason, approval_status)
 
     def _stop_task_locked(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
         rpc = self._rpcs.pop(task["id"], None)

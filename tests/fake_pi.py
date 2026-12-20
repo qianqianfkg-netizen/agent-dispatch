@@ -183,6 +183,19 @@ for line in sys.stdin:
                  "title": "产品选择", "options": ["A 方案 — 推荐", "B 方案"]})
             time.sleep(float(provider_cfg.get("exit_delay", 0.15)))
             sys.exit(0)
+        if behavior == "ask_then_close_stdin":
+            out({"type": "extension_ui_request", "id": "q-fake-closed", "method": "select",
+                 "title": "产品选择", "options": ["A 方案 — 推荐", "B 方案"]})
+            try:
+                sys.stdin.close()
+            except Exception:
+                pass
+            try:
+                os.close(0)
+            except OSError:
+                pass
+            time.sleep(float(provider_cfg.get("duration", 4.0)))
+            continue
         if behavior == "alternating_fail":
             for i, (tool, cmd) in enumerate((("bash", "cmd-a"), ("read", "file-b"), ("bash", "cmd-a"))):
                 out({"type": "tool_execution_start", "toolCallId": f"af{i}", "toolName": tool,
@@ -244,7 +257,7 @@ for line in sys.stdin:
         if behavior == "fail_with_changes":
             for i in range(2):
                 if i == 1:
-                    time.sleep(0.4)
+                    time.sleep(float(provider_cfg.get("between_delay", 0.4)))
                     path = Path(project) / "src" / "app.py"
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text("def add(a, b):\n    return a + b  # staged fix\n", encoding="utf-8")
@@ -260,6 +273,8 @@ for line in sys.stdin:
             continue
         if behavior == "repeat_failing_tool":
             for i in range(2):
+                if i == 1:
+                    time.sleep(0.35)
                 out({"type": "tool_execution_start", "toolCallId": f"rf{i}", "toolName": "bash",
                      "args": {"command": "pytest -q"}})
                 out({"type": "tool_execution_end", "toolCallId": f"rf{i}", "toolName": "bash",

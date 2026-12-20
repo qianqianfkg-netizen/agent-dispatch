@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import base64
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,6 +19,8 @@ from test_p2_scheduler import McpClient, P2TestBase
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "agent_dispatch"))
 from scheduler import Scheduler, SchedulerConfig
 from p3_scheduler import P3Scheduler
+import p3_scheduler as p3_mod
+import p3_helpers as p3_helpers
 
 
 class P4SchedulerTests(P2TestBase):
@@ -886,6 +890,258 @@ class P4SchedulerTests(P2TestBase):
         self.assertNotIn('(literal "/dev/tty")', profile)
         state_root = str(self.state_dir.resolve())
         self.assertNotIn(f'(subpath "{state_root}")', profile)
+
+
+    def test_isolation_file_loss_pauses_before_writeback_and_keeps_original(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (self.project / "README.md").write_text("# original\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# changed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": ["src/app.py"],
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+            allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+            # 等待审批期间隔离副本文件意外丢失
+            (self.state_dir / "work" / tid / "workspace" / "README.md").unlink()
+            snap = client.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "isolation_recovery_failed", snap)
+            self.assertEqual((self.project / "README.md").read_text(encoding="utf-8"), "# original\n")
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                             "def add(a, b):\n    return a - b\n")
+            self.assertEqual(len(self.fake_starts()), 1, "隔离副本损坏不得进入审查")
+            self.assertNotIn("final_brief", snap)
+            self.assertEqual(self.lock_files(), [])
+        finally:
+            client.close()
+
+    def test_all_staging_changes_lost_across_restart_pauses_not_no_changes_complete(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# changed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client1 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client1.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": ["src/app.py"],
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client1, tid, timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+            allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+        finally:
+            client1.close()
+        # 模拟隔离副本改动全部丢失（回到原始文件内容）
+        workdir = self.state_dir / "work" / tid / "workspace"
+        shutil.rmtree(workdir)
+        shutil.copytree(self.project, workdir)
+        client2 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client2, tid, timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "isolation_recovery_failed", snap)
+            self.assertNotIn("final_brief", snap)
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                             "def add(a, b):\n    return a - b\n")
+        finally:
+            client2.close()
+
+    def test_corrupted_valid_baseline_cache_pauses_before_writeback(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# changed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": ["src/app.py"],
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+            allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+            cache_path = self.state_dir / "work" / tid / "baseline_cache.json"
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(data)
+            rel = sorted(data)[0]
+            raw = bytearray(base64.b64decode(data[rel]))
+            raw[0] = ord('X') if raw[0] != ord('X') else ord('Y')
+            data[rel] = base64.b64encode(bytes(raw)).decode("ascii")
+            cache_path.write_text(json.dumps(data), encoding="utf-8")
+            snap = client.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "isolation_recovery_failed", snap)
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                             "def add(a, b):\n    return a - b\n")
+            self.assertFalse((self.project / "README.md").exists())
+            self.assertEqual(len(self.fake_starts()), 1)
+        finally:
+            client.close()
+
+    def test_stale_process_cannot_write_or_overwrite_after_cross_process_cancel(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# changed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched1 = P3Scheduler(cfg)
+        sched2 = P3Scheduler(cfg)
+        try:
+            with mock.patch.dict(os.environ, self.env):
+                snap = sched1.dispatch({
+                    "project": str(self.project), "user_request": "修复 add",
+                    "acceptance": ["src/app.py 返回 a+b"], "task_type": "bugfix",
+                    "model": "deepseek-v4.1-flash", "verify_command": "true",
+                    "allowed_scope": ["src/app.py"],
+                })
+                tid = snap["task_id"]
+                snap = sched1.wait(tid, 15)
+                self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+                allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                                if opt["id"].startswith("allow_scope_expansion:"))
+                workdir = (self.state_dir / "work" / tid / "workspace").resolve()
+                entered = threading.Event()
+                release = threading.Event()
+                original_snapshot = p3_mod.h.git_snapshot
+
+                def delayed_snapshot(repo):
+                    try:
+                        if Path(repo).resolve() == workdir and not entered.is_set():
+                            entered.set()
+                            release.wait(5)
+                    except Exception:
+                        pass
+                    return original_snapshot(repo)
+
+                result_holder: dict = {}
+
+                def run_reply():
+                    result_holder["snap"] = sched1.reply(tid, allow_id)
+
+                with mock.patch.object(p3_mod.h, "git_snapshot", side_effect=delayed_snapshot):
+                    thread = threading.Thread(target=run_reply, daemon=True)
+                    thread.start()
+                    self.assertTrue(entered.wait(5), "未进入写回前计算阶段")
+                    cancelled = sched2.cancel(tid)
+                    self.assertEqual(cancelled["status"], "cancelled", cancelled)
+                    # 取消返回时项目尚未被写
+                    self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                                     "def add(a, b):\n    return a - b\n")
+                    self.assertFalse((self.project / "README.md").exists())
+                    release.set()
+                    thread.join(10)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(result_holder["snap"]["status"], "cancelled", result_holder)
+                self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                                 "def add(a, b):\n    return a - b\n",
+                                 "跨进程取消后旧进程不得继续写回项目")
+                self.assertFalse((self.project / "README.md").exists())
+                stale = {"id": tid, "status": "reviewing", "updated_at": 0}
+                sched2._save(stale)
+                disk = sched1._load_disk(tid)
+                self.assertEqual(disk["status"], "cancelled", "旧进程保存不得覆盖 cancelled")
+        finally:
+            sched1._watch_stop.set()
+            sched2._watch_stop.set()
+
+    def test_question_answer_send_failure_preserves_question_and_marks_lost(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({"providers": {"workbuddy-global": {"behavior": "ask_then_close_stdin",
+                                                              "duration": 4.0}}})
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project), "user_request": "提问后关闭接收通道",
+                "acceptance": ["完成"], "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["status"], "waiting_question", snap)
+            pid = self.last_fake_pid()
+            question = snap.get("question")
+            self.assertTrue(question)
+            snap = client.call({"action": "reply", "task_id": tid, "answer": "B 方案"})
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "question_executor_lost", snap)
+            self.assertTrue(snap.get("question_send_failed"), snap)
+            self.assertEqual(snap.get("question"), question, "发送失败必须保留原问题")
+            self.assertEqual(snap.get("question_answer", {}).get("answer"), "B 方案")
+            self.assertEqual(snap.get("switch_trail"), [], "发送失败不得按普通中断自动切换渠道")
+            self.assertEqual(len(self.fake_starts()), 1)
+            self.assert_process_dead(pid)
+            snap = client.call({"action": "reply", "task_id": tid, "answer": "stop_task"})
+            self.assertEqual(snap["status"], "cancelled", snap)
+        finally:
+            client.close()
+
+    def test_same_batch_failures_with_code_change_not_mispaused(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "fail_with_changes", "between_delay": 0.0}},
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project), "user_request": "同批读取的两次失败",
+                "acceptance": ["修复 add"], "task_type": "general", "model": "deepseek-v4.1-flash",
+                "verify_command": "true",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            history = snap.get("failure_history") or []
+            self.assertEqual(len(history), 2)
+            self.assertEqual([item.get("attempt") for item in history], [1, 1],
+                             "同一批读取无法可靠区分代码状态时不得判连续无进展")
+            self.assertFalse(snap.get("decision"))
+            self.assertIn("staged fix", (self.project / "src" / "app.py").read_text(encoding="utf-8"))
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":
