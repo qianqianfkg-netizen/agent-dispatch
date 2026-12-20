@@ -59,6 +59,27 @@ sid = resume_sid or f"fake-sid-{uuid.uuid4().hex[:8]}"
 state_file = state_dir / f"{sid}.json"
 state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"write_done": False}
 provider_cfg = (scenario.get("providers") or {}).get(provider) or {}
+counters_file = state_dir / "p3_counters.json"
+
+def next_index(name, length):
+    counters = json.loads(counters_file.read_text(encoding="utf-8")) if counters_file.exists() else {}
+    idx = int(counters.get(name, 0))
+    counters[name] = idx + 1
+    counters_file.write_text(json.dumps(counters), encoding="utf-8")
+    return min(idx, max(0, length - 1))
+
+
+def emit_p3_files(files):
+    if not isinstance(files, dict):
+        return
+    for rel, content in files.items():
+        path = Path(project) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(content), encoding="utf-8")
+        out({"type": "tool_execution_start", "toolCallId": f"w-{rel}", "toolName": "write",
+             "args": {"path": str(path)}})
+        out({"type": "tool_execution_end", "toolCallId": f"w-{rel}", "toolName": "write",
+             "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False})
 
 for line in sys.stdin:
     line = line.strip()
@@ -77,6 +98,37 @@ for line in sys.stdin:
              "data": {"disposition": "started"}})
         log({"event": "prompt", "provider": provider, "model": model, "session": sid,
              "message": cmd.get("message", "")})
+        message = cmd.get("message", "")
+        # P3 scripted flows: review prompt / rework prompt / B1 bugfix steps
+        if "[Agent Dispatch 复核审查]" in message and isinstance(scenario.get("p3_reviews"), list) and scenario["p3_reviews"]:
+            steps = scenario["p3_reviews"]
+            step = steps[next_index("review", len(steps))]
+            behavior = step.get("behavior", "normal")
+            if behavior == "exit_no_settle":
+                sys.exit(0)
+            if behavior == "empty":
+                out({"type": "message_end", "message": {
+                    "role": "assistant", "content": [], "provider": provider, "model": model,
+                    "stopReason": "stop"}})
+                out({"type": "agent_settled", "aborted": False})
+            else:
+                text = step.get("text", "REVIEW_VERDICT: PASS")
+                out({"type": "message_end", "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": text}],
+                    "provider": provider, "model": model, "stopReason": "stop"}})
+                out({"type": "agent_settled", "aborted": False})
+            continue
+        if isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 任务]" in message or (
+                isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 返工]" in message):
+            steps = scenario["p3_b1_steps"]
+            step = steps[next_index("b1", len(steps))]
+            emit_p3_files(step.get("write_files") or {})
+            text = step.get("final_text", "已完成修复")
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
         wf = provider_cfg.get("write_file") or scenario.get("write_file")
         if wf and not state.get("write_done"):
             path = Path(wf)

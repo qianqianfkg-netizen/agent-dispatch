@@ -316,8 +316,17 @@ class Scheduler:
             "model_mismatch": None, "process_exited": False,
         })
 
+    def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
+        pass
+
+    def _initial_prompt(self, task: dict[str, Any]) -> str:
+        return _compose_prompt(task)
+
+    def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
+        return []
+
     def _start_pi(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
-        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model]
+        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *self._extra_pi_args(task)]
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
         if resume and task.get("session_id"):
@@ -467,7 +476,7 @@ class Scheduler:
             self._save(task)
             resume = bool(task.get("session_id"))
             prompt = (_compose_continuation(task, str(prev_provider), new_provider, kind)
-                      if resume else _compose_prompt(task))
+                      if resume else self._initial_prompt(task))
             self._start_pi(task, new_provider, exact_model, prompt, resume)
             return
         # no provider left -> block with options (do not loop)
@@ -526,6 +535,7 @@ class Scheduler:
             "last_successful_operation": None, "current_step": "resolving_provider",
             "created_at": _now(), "updated_at": _now(),
         }
+        self._prepare_task(task, args)
         self._save(task)
         if task["executor"] != "pi":
             task["status"] = "failed"
@@ -546,7 +556,7 @@ class Scheduler:
             self._save(task)
             return self._snapshot(task)
         provider, exact_model = usable[0]
-        self._start_pi(task, provider, exact_model, _compose_prompt(task), resume=False)
+        self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
         self._save(task)
         return self._snapshot(task)
 
@@ -620,7 +630,7 @@ class Scheduler:
                     self._save(task)
                     return self._snapshot(task)
                 provider, exact_model = usable[0]
-                self._start_pi(task, provider, exact_model, _compose_prompt(task), resume=False)
+                self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
                 self._drive(task)
                 return self._snapshot(task)
         if answer.startswith("change_model:"):
@@ -640,7 +650,7 @@ class Scheduler:
                     self._save(task)
                     return self._snapshot(task)
                 provider, exact_model = usable[0]
-                self._start_pi(task, provider, exact_model, _compose_prompt(task), resume=False)
+                self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
                 self._drive(task)
                 return self._snapshot(task)
         task["decision"] = {**decision, "reply_error": "无效的选择"}

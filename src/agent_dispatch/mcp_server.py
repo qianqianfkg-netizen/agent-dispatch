@@ -10,7 +10,12 @@ import json
 import sys
 from pathlib import Path
 
-from scheduler import Scheduler, SchedulerConfig
+try:
+    from .p3_scheduler import P3Scheduler as Scheduler
+    from .scheduler import SchedulerConfig
+except ImportError:  # run as a script
+    from p3_scheduler import P3Scheduler as Scheduler
+    from scheduler import SchedulerConfig
 
 TOOL_SPEC = {
     "name": "agent_dispatch",
@@ -31,6 +36,7 @@ TOOL_SPEC = {
             "answer": {"type": "string"},
             "project": {"type": "string"},
             "user_request": {"type": "string"},
+            "verify_command": {"type": "string"},
             "acceptance": {"type": ["string", "array"], "items": {"type": "string"}},
             "task_type": {"type": "string"},
             "allowed_scope": {"type": "string"},
