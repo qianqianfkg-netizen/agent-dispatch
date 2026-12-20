@@ -920,7 +920,7 @@ class P3SchedulerTests(P2TestBase):
 
     def test_skill_rechecked_before_each_executor_start(self) -> None:
         # B1 返工前 bugfix skill 消失 → 不启动返工执行器
-        bug_copy = self.fake_dir / "bugfix-skill-copy.md"
+        bug_copy = self.fake_state / "bugfix-skill-copy.md"
         bug_copy.write_bytes(Path(BUG_SKILL).read_bytes())
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         cfg["bugfix_skill_path"] = str(bug_copy)
@@ -945,7 +945,7 @@ class P3SchedulerTests(P2TestBase):
         finally:
             client.close()
         # B1 完成后 review skill 消失 → 不启动 B2 执行器
-        review_copy = self.fake_dir / "review-skill-copy.md"
+        review_copy = self.fake_state / "review-skill-copy.md"
         review_copy.write_bytes(Path(REVIEW_SKILL).read_bytes())
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         cfg["bugfix_skill_path"] = BUG_SKILL

@@ -86,9 +86,9 @@ class P2TestBase(unittest.TestCase):
         self.hub_data = self.tmp / "hub-data"
         self.hub_agent = self.tmp / "hub-agent"
         self.fake_dir = self.state_dir / "fake"
-        self.fake_dir.mkdir(parents=True, exist_ok=True)
         self.fake_state = self.fake_dir / "fake-state"
-        self.fake_log = self.fake_dir / "fake-pi.log"
+        self.fake_state.mkdir(parents=True, exist_ok=True)
+        self.fake_log = self.fake_state / "fake-pi.log"
         self.fake_scenario = self.tmp / "fake-scenario.json"
         self.fake_catalog = self.tmp / "fake-catalog.json"
         self.pi_wrapper = self.tmp / "pi-wrapper.sh"

@@ -1,6 +1,6 @@
 # P4 报告：提问、审批与卡住反馈
 
-日期：2026-12-20 · 状态：**P4 复审整改完成，待独立复审**（未调用真实模型、未改宿主权限/沙箱；Agent Island 通知集成未验证）
+日期：2026-12-20 · 状态：**P4 二次复审整改完成，待独立复审**（未调用真实模型、未改宿主权限/沙箱；Agent Island 通知集成未验证）
 
 ## 一、交付内容
 
@@ -24,7 +24,7 @@
 
 ## 三、验收测试
 
-命令：`python3.12 tests/test_p4_scheduler.py` → **16/16 通过**；回归：`test_p2_scheduler.py` 4/4、`test_p3_evidence.py` 8/8、`test_p3_scheduler.py` 33/33 全通过。
+命令：`python3.12 tests/test_p4_scheduler.py` → **26/26 通过**；回归：`test_p2_scheduler.py` 4/4、`test_p3_evidence.py` 8/8、`test_p3_scheduler.py` 33/33 全通过。
 
 | 用例 | 断言要点 |
 |---|---|
@@ -45,7 +45,17 @@
 | `test_git_root_and_subdir_share_same_write_lock_and_repo_locked_stop_option_works` | Git 仓库根目录与子目录共用写入锁；`repo_locked` 的 `stop_task` 可用 |
 | `test_release_write_lock_refuses_live_executor_pid` | 执行器 PID 仍存活时 `_release_write_lock` 返回 False 且锁文件保留 |
 
-## 四、边界与未验证项
+## 四、二次复审整改（2026-12-20）
+
+1. **写回前重新取锁并校验冲突**：隔离副本同步回真实项目前重新 `_acquire_write_lock`，并用基线/上次已写回状态比对目标文件哈希；锁被其他任务占用暂停 `repo_locked`，目标文件被其他任务或用户改动暂停 `writeback_conflict`（附 `conflicts` 列表），真实项目不被覆盖。
+2. **持久化隔离副本与基线**：`work/<task>/staging.json` 保存隔离基线快照、已改动/已写回状态；`baseline_cache.json`（0600）保存允许范围内的基线内容；重启恢复校验元数据/工作副本/缓存，失败暂停 `isolation_recovery_failed`，禁止重新拷贝覆盖或虚假完成。
+3. **提问失联空值修复**：`_mark_question_executor_lost` 兼容 `decision=None`；前台 `reply` 与后台监控共用状态锁，失联瞬间回复不再抛空值异常，仍保留问题与回答。
+4. **工作副本指纹**：重复失败的内容指纹改为基于执行器实际隔离工作副本相对其基线计算；同一失败命令但副本代码已变化时不计连续无进展。
+5. **统一前后台状态**：调度器以内存活动任务对象为单一状态，由锁串行化后台 watcher 与前台 `wait/get/reply/cancel`，每次访问同步磁盘最新状态；等待与后台暂停结果一致，不互相覆盖。
+6. **收窄隔离写权限**：执行器写沙箱不再放行整个 `/tmp`、`/private/tmp`、`/dev/tty` 或状态目录，仅放行本任务工作副本、本任务临时目录、Pi 会话/agent 目录及显式测试替身目录（生产为空）。
+7. **补齐反向测试**：新增 10 个 P4 用例覆盖写回锁冲突/文件冲突、重启恢复成功与三类恢复失败、提问失联空值、工作副本指纹、前后台并发状态、写沙箱收窄。
+
+## 五、边界与未验证项
 
 - **Agent Island 本地通知**：本阶段未安装/调用 Agent Island 通知接口；当前仅提供本机持久化的任务/待答/审批状态与 `progress` 查询，离线时需 A 重连后查询（P5/上线阶段再接本地通知）。通知中不得放源码/密钥/原始日志。
 - **Pi 内建工具审批拦截**：P4 审批仅覆盖调度器自身的受控高风险动作（扩大允许范围、付费渠道）；Pi/其扩展自身是否有可拦截的审批机制仍需按 PLAN 后续实测，缺少可靠拦截时继续只允许受限只读/写操作（B2 仅 read/grep/find/ls）。

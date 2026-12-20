@@ -241,6 +241,23 @@ for line in sys.stdin:
                 "provider": provider, "model": model, "stopReason": "stop"}})
             out({"type": "agent_settled", "aborted": False})
             continue
+        if behavior == "fail_with_changes":
+            for i in range(2):
+                if i == 1:
+                    time.sleep(0.4)
+                    path = Path(project) / "src" / "app.py"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("def add(a, b):\n    return a + b  # staged fix\n", encoding="utf-8")
+                out({"type": "tool_execution_start", "toolCallId": f"fc{i}", "toolName": "bash",
+                     "args": {"command": "pytest -q"}})
+                out({"type": "tool_execution_end", "toolCallId": f"fc{i}", "toolName": "bash",
+                     "result": {"content": [{"type": "text", "text": "AssertionError: same failure"}]},
+                     "isError": True})
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "STAGED_FIX_DONE"}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
         if behavior == "repeat_failing_tool":
             for i in range(2):
                 out({"type": "tool_execution_start", "toolCallId": f"rf{i}", "toolName": "bash",

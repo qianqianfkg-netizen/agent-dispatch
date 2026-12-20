@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_p2_scheduler import McpClient, P2TestBase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "agent_dispatch"))
 from scheduler import Scheduler, SchedulerConfig
+from p3_scheduler import P3Scheduler
 
 
 class P4SchedulerTests(P2TestBase):
@@ -561,6 +564,328 @@ class P4SchedulerTests(P2TestBase):
         task["executor_pid"] = 99999999
         self.assertTrue(sched._release_write_lock(task))
         self.assertFalse(lock.exists())
+
+
+    def test_writeback_pauses_on_external_file_conflict_and_keeps_external_change(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (self.project / "README.md").write_text("# original\n", encoding="utf-8")
+        original_app = (self.project / "src" / "app.py").read_text(encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# changed by task\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": ["src/app.py"],
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+            starts_before = len(self.fake_starts())
+            # 暂停期间真实项目文件被其他任务/用户改动
+            (self.project / "README.md").write_text("# external change\n", encoding="utf-8")
+            allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+            snap = client.call({"action": "reply", "task_id": snap["task_id"], "answer": allow_id})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "writeback_conflict", snap)
+            self.assertIn("README.md", snap["decision"].get("conflicts") or [])
+            self.assertEqual((self.project / "README.md").read_text(encoding="utf-8"), "# external change\n")
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"), original_app)
+            self.assertEqual(len(self.fake_starts()), starts_before, "写回冲突不得进入审查")
+            self.assertNotIn("final_brief", snap)
+            self.assertEqual(self.lock_files(), [])
+            snap = client.call({"action": "reply", "task_id": snap["task_id"], "answer": "stop_task"})
+            self.assertEqual(snap["status"], "cancelled", snap)
+        finally:
+            client.close()
+
+    def test_writeback_reacquires_repo_lock_and_pauses_when_other_task_holds_it(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        original_app = (self.project / "src" / "app.py").read_text(encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# out of scope\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            first = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": ["src/app.py"],
+            })
+            first = self.wait_until(client, first["task_id"], timeout=15)
+            self.assertEqual(first["decision"]["reason"], "scope_expansion_required", first)
+            # 暂停期间另一个任务取得同一仓库写入锁
+            self.set_scenario({"providers": {"workbuddy-global": {"behavior": "ask_question"}}})
+            second = client.call({
+                "action": "dispatch", "project": str(self.project), "user_request": "占用写入锁",
+                "acceptance": ["等待回答"], "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            second = self.wait_until(client, second["task_id"], timeout=15)
+            self.assertEqual(second["status"], "waiting_question", second)
+            self.assertEqual(len(self.lock_files()), 1)
+            allow_id = next(opt["id"] for opt in first["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+            first = client.call({"action": "reply", "task_id": first["task_id"], "answer": allow_id})
+            first = self.wait_until(client, first["task_id"], timeout=15)
+            self.assertEqual(first["status"], "blocked_needs_decision", first)
+            self.assertEqual(first["decision"]["reason"], "repo_locked", first)
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"), original_app)
+            self.assertEqual(len(self.lock_files()), 1, "写入锁仍归第二个任务持有")
+            still = client.call({"action": "get", "task_id": second["task_id"]})
+            self.assertEqual(still["status"], "waiting_question", still)
+            client.call({"action": "cancel", "task_id": second["task_id"]})
+            client.call({"action": "cancel", "task_id": first["task_id"]})
+        finally:
+            client.close()
+
+    def test_restart_recovers_persisted_staging_and_baseline(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "src").mkdir()
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# out of scope\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client1 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client1.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": ["src/app.py"],
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client1, tid, timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+            workroot = self.state_dir / "work" / tid
+            self.assertTrue((workroot / "staging.json").is_file())
+            self.assertTrue((workroot / "baseline_cache.json").is_file())
+            allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+        finally:
+            client1.close()
+        # 新 MCP 进程/调度器恢复隔离副本与基线后继续
+        client2 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client2, tid, timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            self.assertIn("src/app.py", snap["changes"]["modified"])
+            self.assertTrue((self.project / "README.md").exists())
+            self.assertFalse(workroot.exists(), "完成清理隔离副本")
+        finally:
+            client2.close()
+
+    def _seed_scope_pause_task(self, client: McpClient) -> tuple[dict, Path, str]:
+        (self.project / "src").mkdir(exist_ok=True)
+        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# out of scope\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        snap = client.call({
+            "action": "dispatch", "project": str(self.project),
+            "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+            "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+            "allowed_scope": ["src/app.py"],
+        })
+        tid = snap["task_id"]
+        snap = self.wait_until(client, tid, timeout=15)
+        self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
+        allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                        if opt["id"].startswith("allow_scope_expansion:"))
+        return snap, self.state_dir / "work" / tid, allow_id
+
+    def test_restart_with_missing_staging_pauses_not_fake_complete(self) -> None:
+        self.seed_hub("both_available")
+        client1 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap, workroot, allow_id = self._seed_scope_pause_task(client1)
+            tid = snap["task_id"]
+        finally:
+            client1.close()
+        shutil.rmtree(workroot / "workspace")
+        client2 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client2, tid, timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "isolation_recovery_failed", snap)
+            self.assertNotIn("final_brief", snap)
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                             "def add(a, b):\n    return a - b\n")
+            self.assertFalse((self.project / "README.md").exists())
+            self.assertEqual(len(self.fake_starts()), 1, "恢复失败不得启动审查/执行")
+            self.assertEqual(self.lock_files(), [])
+            snap = client2.call({"action": "reply", "task_id": tid, "answer": "stop_task"})
+            self.assertEqual(snap["status"], "cancelled", snap)
+        finally:
+            client2.close()
+
+    def test_restart_with_missing_staging_metadata_pauses(self) -> None:
+        self.seed_hub("both_available")
+        client1 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap, workroot, allow_id = self._seed_scope_pause_task(client1)
+            tid = snap["task_id"]
+        finally:
+            client1.close()
+        (workroot / "staging.json").unlink()
+        client2 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client2, tid, timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "isolation_recovery_failed", snap)
+            self.assertNotIn("final_brief", snap)
+            self.assertFalse((self.project / "README.md").exists())
+        finally:
+            client2.close()
+
+
+
+    def test_restart_with_missing_baseline_cache_pauses(self) -> None:
+        self.seed_hub("both_available")
+        client1 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap, workroot, allow_id = self._seed_scope_pause_task(client1)
+            tid = snap["task_id"]
+        finally:
+            client1.close()
+        (workroot / "baseline_cache.json").unlink()
+        client2 = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
+            snap = self.wait_until(client2, tid, timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "isolation_recovery_failed", snap)
+            self.assertNotIn("final_brief", snap)
+            self.assertFalse((self.project / "README.md").exists())
+        finally:
+            client2.close()
+
+    def test_question_lost_reply_when_decision_is_none_has_no_null_exception(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({"providers": {"workbuddy-global": {"behavior": "ask_then_exit", "exit_delay": 0.4}}})
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched = P3Scheduler(cfg)
+        sched._watch_stop.set()
+        with mock.patch.dict(os.environ, self.env):
+            snap = sched.dispatch({
+                "project": str(self.project), "user_request": "提问后立即退出",
+                "acceptance": ["完成"], "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            task = sched._load(tid)
+            # 等待 fake Pi 发出提问但仍未退出
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                sched._pump(task)
+                sched._save(task)
+                if task.get("status") == "waiting_question":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(task.get("status"), "waiting_question")
+            self.assertIsNone(task.get("decision"))
+            time.sleep(0.6)  # 执行器此刻已失联，后台 watcher 已停，decision 仍为 None
+            snap = sched.reply(tid, "B 方案")
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "question_executor_lost", snap)
+            self.assertEqual(snap.get("question_answer", {}).get("answer"), "B 方案")
+            self.assertTrue(snap.get("question"))
+            snap = sched.reply(tid, "stop_task")
+            self.assertEqual(snap["status"], "cancelled", snap)
+
+    def test_change_fingerprint_uses_executor_workspace(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "fail_with_changes"}},
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project), "user_request": "失败但已改动隔离副本",
+                "acceptance": ["修复 add"], "task_type": "general", "model": "deepseek-v4.1-flash",
+                "verify_command": "true",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            history = snap.get("failure_history") or []
+            self.assertEqual([item.get("attempt") for item in history], [1, 1])
+            self.assertNotEqual(history[0].get("changes_fp"), history[1].get("changes_fp"),
+                                "指纹必须随执行器工作副本内容变化")
+            self.assertIn("staged fix", (self.project / "src" / "app.py").read_text(encoding="utf-8"))
+        finally:
+            client.close()
+
+    def test_wait_and_background_watcher_share_task_state(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({"providers": {"workbuddy-global": {"behavior": "delayed_repeat_fail",
+                                                              "delay": 0.2, "duration": 6.0}}})
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project), "user_request": "等待与后台并发",
+                "acceptance": ["完成"], "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            pid = self.last_fake_pid()
+            # 前台 wait 与后台 watcher 同时工作，不能互相覆盖状态或等到虚假完成
+            snap = client.call({"action": "wait", "task_id": tid, "timeout_sec": 10})
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "repeated_failure_no_progress", snap)
+            self.assert_process_dead(pid)
+            self.assertEqual(self.lock_files(), [])
+            disk = json.loads((self.state_dir / f"{tid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk["status"], "blocked_needs_decision")
+            self.assertEqual(disk["decision"]["reason"], "repeated_failure_no_progress")
+            snap = client.call({"action": "reply", "task_id": tid, "answer": "stop_task"})
+            self.assertEqual(snap["status"], "cancelled", snap)
+        finally:
+            client.close()
+
+    def test_sandbox_write_roots_narrowed_to_task_temp_and_agent_dirs(self) -> None:
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched = P3Scheduler(cfg)
+        sched._watch_stop.set()
+        task = {"id": "sandbox-unit", "project": str(self.project), "allowed_scope": "项目目录内"}
+        self.assertIsNone(sched._ensure_workspace(task))
+        wrapped = sched._wrap_pi_command(task, ["/bin/true"])
+        self.assertEqual(wrapped[0], "/usr/bin/sandbox-exec")
+        profile = wrapped[2]
+        workdir = Path(sched._staging[task["id"]]["workdir"]).resolve()
+        self.assertIn(str(workdir), profile)
+        self.assertIn(str(workdir.parent / "tmp"), profile)
+        self.assertNotIn('(subpath "/tmp")', profile)
+        self.assertNotIn('(subpath "/private/tmp")', profile)
+        self.assertNotIn('(literal "/dev/tty")', profile)
+        state_root = str(self.state_dir.resolve())
+        self.assertNotIn(f'(subpath "{state_root}")', profile)
 
 
 if __name__ == "__main__":

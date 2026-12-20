@@ -2,6 +2,7 @@
 """P3 scheduler extension: baseline/diff + isolated verify + independent read-only review + rework loop."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ PAUSE_REASONS = {
     "session_missing", "scope_expansion_required", "rework_no_changes",
     "verification_isolation_unavailable", "verification_unavailable",
     "invalid_scope", "evidence_unavailable",
+    "isolation_recovery_failed", "writeback_conflict", "repo_locked",
 }
 
 
@@ -69,25 +71,116 @@ class P3Scheduler(Scheduler):
         task["continue_rework_used"] = False
         task["rework_history"] = []
 
-    def _ensure_workspace(self, task: dict[str, Any]) -> None:
-        project = Path(task["project"])
-        if "baseline" not in task:
-            baseline = h.git_snapshot(project)
-            task["baseline"] = baseline
-            self._baselines[task["id"]] = evidence.capture_baseline(project, baseline, task["allowed_scope"])
-        if task.get("executor_workdir") and task["id"] in self._staging:
+    def _persist_baseline_cache(self, task: dict[str, Any]) -> None:
+        workroot = self.cfg.state_dir / "work" / task["id"]
+        if not workroot.is_dir():
+            return
+        cache = self._baselines.get(task["id"]) or {}
+        data = {rel: base64.b64encode(content).decode("ascii") for rel, content in cache.items()}
+        path = workroot / "baseline_cache.json"
+        tmp = path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+
+    def _persist_staging(self, task: dict[str, Any], staging: dict[str, Any] | None = None) -> None:
+        staging = staging or self._staging.get(task["id"])
+        if staging is None:
             return
         workroot = self.cfg.state_dir / "work" / task["id"]
+        if not workroot.is_dir():
+            return
+        meta = {
+            "schema": 1, "task_id": task["id"], "workdir": staging["workdir"],
+            "baseline": staging["baseline"], "touched": sorted(staging.get("touched") or []),
+            "applied": staging.get("applied") or {},
+            "updated_at": _now(),
+        }
+        path = workroot / "staging.json"
+        tmp = path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+
+    def _recover_staging(self, task: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        workroot = self.cfg.state_dir / "work" / task["id"]
         workdir = workroot / "workspace"
-        if workroot.exists():
-            shutil.rmtree(workroot, ignore_errors=True)
+        meta_path = workroot / "staging.json"
+        cache_path = workroot / "baseline_cache.json"
+        if not meta_path.is_file():
+            return None, "隔离副本元数据缺失，无法恢复"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return None, f"隔离副本元数据损坏，无法恢复: {exc}"
+        if not isinstance(meta, dict) or meta.get("task_id") != task["id"]:
+            return None, "隔离副本元数据与任务不匹配，无法恢复"
+        if not workdir.is_dir():
+            return None, "隔离工作副本缺失，无法恢复"
+        try:
+            if Path(str(meta.get("workdir") or "")).resolve() != workdir.resolve():
+                return None, "隔离工作副本路径不一致，无法恢复"
+        except Exception:
+            return None, "隔离工作副本路径无效，无法恢复"
+        baseline = meta.get("baseline")
+        if not isinstance(baseline, dict) or not isinstance(baseline.get("entries"), dict):
+            return None, "隔离基线信息缺失或损坏，无法恢复"
+        if not cache_path.is_file():
+            return None, "基线缓存缺失，无法恢复"
+        try:
+            raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_cache, dict):
+                raise ValueError("基线缓存格式错误")
+            cache: dict[str, bytes] = {}
+            for rel, encoded in raw_cache.items():
+                if not isinstance(rel, str) or not isinstance(encoded, str):
+                    raise ValueError("基线缓存格式错误")
+                cache[rel] = base64.b64decode(encoded.encode("ascii"), validate=True)
+        except Exception as exc:
+            return None, f"基线缓存损坏，无法恢复: {exc}"
+        self._baselines[task["id"]] = cache
+        applied = meta.get("applied")
+        if not isinstance(applied, dict):
+            applied = {}
+        staging = {
+            "workdir": str(workdir), "baseline": baseline,
+            "touched": {p for p in (meta.get("touched") or []) if isinstance(p, str)},
+            "applied": {k: v for k, v in applied.items() if isinstance(k, str) and isinstance(v, dict)},
+        }
+        self._staging[task["id"]] = staging
+        task["executor_workdir"] = str(workdir)
+        return staging, None
+
+    def _ensure_workspace(self, task: dict[str, Any], allow_create: bool = True) -> str | None:
+        project = Path(task["project"])
+        workroot = self.cfg.state_dir / "work" / task["id"]
+        if task["id"] in self._staging:
+            return None
+        if task.get("baseline") is not None or task.get("executor_workdir") or workroot.exists():
+            _, error = self._recover_staging(task)
+            return error
+        if not allow_create:
+            return "缺少隔离工作副本与基线信息，无法恢复"
+        baseline = h.git_snapshot(project)
+        task["baseline"] = baseline
+        self._baselines[task["id"]] = evidence.capture_baseline(project, baseline, task["allowed_scope"])
+        workdir = workroot / "workspace"
         workroot.mkdir(parents=True, exist_ok=True)
         h._copy_isolated(project, workdir)
         staging_baseline = h.git_snapshot(workdir)
         task["executor_workdir"] = str(workdir)
         self._staging[task["id"]] = {
-            "workdir": str(workdir), "baseline": staging_baseline, "touched": set(),
+            "workdir": str(workdir), "baseline": staging_baseline, "touched": set(), "applied": {},
         }
+        self._persist_baseline_cache(task)
+        self._persist_staging(task)
+        return None
 
     def _preflight(self, task: dict[str, Any]) -> None:
         if not evidence.scope_patterns(task["allowed_scope"]):
@@ -106,7 +199,9 @@ class P3Scheduler(Scheduler):
             task["current_step"] = "failed"
             task["error"] = "oil-code-review Skill 缺失或不可读，禁止执行"
             return
-        self._ensure_workspace(task)
+        error = self._ensure_workspace(task)
+        if error:
+            self._pause(task, "isolation_recovery_failed", error)
 
     def _initial_prompt(self, task: dict[str, Any]) -> str:
         prompt = super()._initial_prompt(task)
@@ -130,7 +225,10 @@ class P3Scheduler(Scheduler):
         task["review_skill"] = review
         if not (review.get("exists") and review.get("readable") and review.get("sha256")):
             return "oil-code-review Skill 缺失或不可读，禁止启动执行器"
-        self._ensure_workspace(task)
+        error = self._ensure_workspace(task, allow_create=False)
+        if error:
+            self._pause(task, "isolation_recovery_failed", error)
+            return error
         return None
 
     def _wrap_pi_command(self, task: dict[str, Any], args: list[str]) -> list[str]:
@@ -146,17 +244,17 @@ class P3Scheduler(Scheduler):
         allowed = {str(workdir), str(workdir.parent / "tmp")}
         if self.cfg.session_dir:
             allowed.add(str(Path(self.cfg.session_dir).resolve()))
-        allowed.add(str((self.cfg.state_dir / "fake").resolve()))
         pi_agent = Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent"))
         allowed.add(str(pi_agent.resolve()))
-        for extra in ("/tmp", "/private/tmp"):
-            if Path(extra).exists():
-                allowed.add(str(Path(extra).resolve()))
+        # 测试替身目录由环境显式指定时才放行，生产环境为空；不再放行整个 /tmp 或 state_dir
+        fake_state = os.environ.get("FAKE_PI_STATE_DIR")
+        if fake_state:
+            allowed.add(str(Path(fake_state).resolve()))
         rules = []
         for path in sorted(allowed):
             real = path.replace("\\", "/").replace('"', '\\"')
             rules.append(f'(allow file-write* (subpath "{real}"))')
-        for dev in ("/dev/null", "/dev/zero", "/dev/tty"):
+        for dev in ("/dev/null", "/dev/zero"):
             rules.append(f'(allow file-write* (literal "{dev}"))')
         profile = "(version 1)(allow default)(deny file-write*)" + "".join(rules)
         return [sb, "-p", profile, *args]
@@ -190,6 +288,12 @@ class P3Scheduler(Scheduler):
 
     def _current_change_fingerprint(self, task: dict[str, Any]) -> str:
         try:
+            staging = self._staging.get(task["id"])
+            if staging is None and task.get("executor_workdir"):
+                staging, _ = self._recover_staging(task)
+            if staging is not None:
+                workdir = Path(staging["workdir"])
+                return h.changes_fingerprint(h.git_delta(staging["baseline"], h.git_snapshot(workdir), workdir))
             baseline = task.get("baseline")
             if not baseline:
                 return ""
@@ -240,12 +344,43 @@ class P3Scheduler(Scheduler):
                 if dst.is_symlink() or dst.is_file():
                     dst.unlink()
 
+    def _writeback_conflicts(self, task: dict[str, Any], staging: dict[str, Any], touched: set[str]) -> list[str]:
+        project = Path(task["project"]).resolve()
+        entries = (staging.get("baseline") or {}).get("entries") or {}
+        applied = staging.get("applied") or {}
+        conflicts: list[str] = []
+        for rel in sorted(touched):
+            if not evidence.safe_rel(rel):
+                continue
+            path = project / rel
+            expected = applied.get(rel) if rel in applied else entries.get(rel)
+            expected_exists = bool(expected and expected.get("exists"))
+            current_exists = path.is_symlink() or path.exists()
+            if not expected_exists:
+                if current_exists:
+                    conflicts.append(rel)
+                continue
+            current = h._entry_of(project, rel, "")
+            if (not current or not current.get("exists")
+                    or current.get("hash") != expected.get("hash")
+                    or bool(current.get("symlink")) != bool(expected.get("symlink"))):
+                conflicts.append(rel)
+        return conflicts
+
     # ------------------------------------------------------------------ P3 stages
     def _after_b1(self, task: dict[str, Any]) -> None:
         project = Path(task["project"])
         baseline = task.get("baseline") or h.git_snapshot(project)
-        staging = self._staging.get(task["id"])
         task["b1_result"] = task.get("result") or task.get("b1_result")
+        if task["id"] not in self._staging:
+            recovery_error = self._ensure_workspace(task, allow_create=False)
+            if recovery_error is not None:
+                self._pause(task, "isolation_recovery_failed", recovery_error)
+                return
+        staging = self._staging.get(task["id"])
+        if staging is None:
+            self._pause(task, "isolation_recovery_failed", "隔离工作副本不可用，无法继续")
+            return
 
         def record_rework(delta: dict[str, Any]) -> None:
             if task.get("p3_stage") == "reworking" and task.get("rework_history"):
@@ -290,8 +425,50 @@ class P3Scheduler(Scheduler):
                 self._pause(task, "evidence_unavailable", "改动包含敏感文件，已暂停快验和审查")
                 return
             touched = set(staging.get("touched") or set()) | changed_paths
-            self._sync_staging_to_project(task, staging, touched)
-            staging["touched"] = touched
+            if touched:
+                # 写回真实项目前重新获取仓库锁，并校验目标文件未被其他任务/用户改动
+                lock_error = self._acquire_write_lock(task)
+                if lock_error is not None:
+                    task["changes"] = staged_changes
+                    record_rework(staged_changes)
+                    task["p3_stage"] = "reviewing"
+                    task["status"] = "reviewing"
+                    task["current_step"] = "reviewing"
+                    self._save(task)
+                    self._pause(task, "repo_locked", lock_error)
+                    return
+                conflicts: list[str] = []
+                try:
+                    conflicts = self._writeback_conflicts(task, staging, touched)
+                    if not conflicts:
+                        self._sync_staging_to_project(task, staging, touched)
+                        workdir = Path(staging["workdir"])
+                        applied = staging.setdefault("applied", {})
+                        for rel in touched:
+                            if not evidence.safe_rel(rel):
+                                continue
+                            entry = h._entry_of(workdir, rel, "")
+                            applied[rel] = {
+                                "exists": bool(entry and entry.get("exists")),
+                                "symlink": bool(entry and entry.get("symlink")),
+                                "hash": (entry or {}).get("hash"),
+                            }
+                        staging["touched"] = touched
+                        self._persist_staging(task, staging)
+                finally:
+                    self._release_write_lock(task)
+                if conflicts:
+                    task["changes"] = staged_changes
+                    task["writeback_conflicts"] = conflicts
+                    record_rework(staged_changes)
+                    task["p3_stage"] = "reviewing"
+                    task["status"] = "reviewing"
+                    task["current_step"] = "reviewing"
+                    self._save(task)
+                    self._pause(task, "writeback_conflict",
+                                f"写回前发现目标文件已被修改: {', '.join(conflicts)}",
+                                extra={"conflicts": conflicts})
+                    return
 
         current = h.git_snapshot(project)
         changes = h.git_delta(baseline, current, project)

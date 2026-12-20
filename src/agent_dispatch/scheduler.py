@@ -180,6 +180,7 @@ class Scheduler:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._rpcs: dict[str, PiRpc] = {}
         self._runtime: dict[str, dict[str, Any]] = {}
+        self._active_tasks: dict[str, dict[str, Any]] = {}
         self._catalog_cache: dict[str, tuple[float, set[tuple[str, str]]]] = {}
         self._watch_lock = threading.RLock()
         self._watch_stop = threading.Event()
@@ -191,13 +192,15 @@ class Scheduler:
         return self.cfg.state_dir / f"{task_id}.json"
 
     def _save(self, task: dict[str, Any]) -> None:
-        task["updated_at"] = _now()
-        path = self._task_path(task["id"])
-        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        with self._watch_lock:
+            self._active_tasks[task["id"]] = task
+            task["updated_at"] = _now()
+            path = self._task_path(task["id"])
+            tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
 
-    def _load(self, task_id: str) -> dict[str, Any] | None:
+    def _load_disk(self, task_id: str) -> dict[str, Any] | None:
         path = self._task_path(task_id)
         if not path.exists():
             return None
@@ -205,6 +208,20 @@ class Scheduler:
             return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return None
+
+    def _load(self, task_id: str) -> dict[str, Any] | None:
+        with self._watch_lock:
+            disk = self._load_disk(task_id)
+            active = self._active_tasks.get(task_id)
+            if disk is None:
+                return active
+            if active is None:
+                self._active_tasks[task_id] = disk
+                return disk
+            if active is not disk:
+                active.clear()
+                active.update(disk)
+            return active
 
     def _snapshot(self, task: dict[str, Any]) -> dict[str, Any]:
         fields = (
@@ -648,6 +665,9 @@ class Scheduler:
     def _start_pi_locked(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
         skill_error = self._pre_start_skill_check(task)
         if skill_error is not None:
+            if task.get("status") == "blocked_needs_decision":
+                self._save(task)
+                return
             task["status"] = "failed"
             task["current_step"] = "failed"
             task["error"] = skill_error
@@ -972,10 +992,12 @@ class Scheduler:
                         task = self._load(task_id)
                         if task is None:
                             continue
-                        try:
-                            self._pump(task)
-                        except Exception:
-                            continue
+                        terminal = task.get("status") in ("cancelled", "failed", "completed")
+                        if not terminal:
+                            try:
+                                self._pump(task)
+                            except Exception:
+                                continue
                         rt = self._runtime.get(task_id) or {}
                         terminal = task.get("status") in ("cancelled", "failed", "completed")
                         if rt.get("abort_for_repeat") or rt.get("cleanup_executor") or terminal:
@@ -1031,6 +1053,10 @@ class Scheduler:
 
     # ------------------------------------------------------------------ public api
     def dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
+        with self._watch_lock:
+            return self._dispatch_locked(args)
+
+    def _dispatch_locked(self, args: dict[str, Any]) -> dict[str, Any]:
         project = str(Path(str(args.get("project") or ".")).expanduser().resolve())
         task_id = "p2-" + secrets.token_hex(4)
         model = str(args.get("model") or self.cfg.default_model)
@@ -1084,19 +1110,25 @@ class Scheduler:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
         deadline = time.time() + max(0.1, min(float(timeout_sec), 120.0))
         while True:
-            self._drive(task)
-            if task["status"] in COMPLETED_STATUSES:
-                return self._snapshot(task)
-            if time.time() >= deadline:
-                return self._snapshot(task)
+            with self._watch_lock:
+                refreshed = self._load(task_id)
+                if refreshed is not None:
+                    task = refreshed
+                self._drive(task)
+                if task["status"] in COMPLETED_STATUSES:
+                    return self._snapshot(task)
+                if time.time() >= deadline:
+                    return self._snapshot(task)
             time.sleep(0.2)
 
     def _mark_question_executor_lost(self, task: dict[str, Any], answer: str | None = None) -> None:
-        question = task.get("question") or (task.get("decision") or {}).get("question")
+        previous = task.get("decision")
+        previous = previous if isinstance(previous, dict) else {}
+        question = task.get("question") or previous.get("question")
         task["question"] = question
         if answer is not None:
             task["question_answer"] = {"question": question, "answer": answer, "at": _now()}
-        decision = task.get("decision") if task.get("decision", {}).get("reason") == "question_executor_lost" else {}
+        decision = previous if previous.get("reason") == "question_executor_lost" else {}
         task["decision"] = {
             "reason": "question_executor_lost",
             "detail": "执行器在等待回答期间失联；已保留问题与回答，不会自动切换 Provider 或报告完成",
@@ -1110,6 +1142,10 @@ class Scheduler:
         self._save(task)
 
     def reply(self, task_id: str, answer: str) -> dict[str, Any]:
+        with self._watch_lock:
+            return self._reply_locked(task_id, answer)
+
+    def _reply_locked(self, task_id: str, answer: str) -> dict[str, Any]:
         task = self._load(task_id)
         if task is None:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
@@ -1228,13 +1264,18 @@ class Scheduler:
         return self._snapshot(task)
 
     def get(self, task_id: str) -> dict[str, Any]:
-        task = self._load(task_id)
-        if task is None:
-            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
-        self._drive(task)
-        return self._snapshot(task)
+        with self._watch_lock:
+            task = self._load(task_id)
+            if task is None:
+                return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+            self._drive(task)
+            return self._snapshot(task)
 
     def _stop_task(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
+        with self._watch_lock:
+            return self._stop_task_locked(task, reason, approval_status)
+
+    def _stop_task_locked(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
         rpc = self._rpcs.pop(task["id"], None)
         stopped = True
         if rpc is not None:
@@ -1272,10 +1313,11 @@ class Scheduler:
         return True
 
     def cancel(self, task_id: str) -> dict[str, Any]:
-        task = self._load(task_id)
-        if task is None:
-            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
-        if task.get("status") in ("completed", "failed", "cancelled"):
+        with self._watch_lock:
+            task = self._load(task_id)
+            if task is None:
+                return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+            if task.get("status") in ("completed", "failed", "cancelled"):
+                return self._snapshot(task)
+            self._stop_task(task, reason="cancelled", approval_status="revoked")
             return self._snapshot(task)
-        self._stop_task(task, reason="cancelled", approval_status="revoked")
-        return self._snapshot(task)
