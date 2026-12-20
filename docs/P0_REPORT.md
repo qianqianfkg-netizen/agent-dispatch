@@ -1,8 +1,8 @@
 # P0 报告：Codex / AGY 到 Pi 的连通性实测
 
-日期：2026-12-20 · 执行：Pi（模型 `workbuddy/deepseek-v4.1-flash`）· 状态：**P0 有条件通过**
+日期：2026-12-20 · 执行：Pi（模型 `workbuddy/deepseek-v4.1-flash`）· 状态：**P0 通过（补充 MCP 验证后）**
 
-**一句话结论**：Codex（无头 CLI）与 AGY 都能真实把任务送到 Pi，并拿到正确标记、真实 Pi 会话、实际 Provider 与模型；但结论是**有条件通过**——AGY 的结果依赖现有工作流的 `BypassSandbox: true`，其默认终端沙箱会拦掉全部网络（连本机回环都不通）；Codex 只验证了 `codex exec` 无头形态，**用户实际使用的 ChatGPT 桌面端尚未验证**。下一阶段架构改为统一的「宿主 MCP 工具 → 本地调度器 → Pi」，不默认依赖 `BypassSandbox`、不扩大宿主权限，可行性与待补验证项见 [P0_MCP_ASSESSMENT.md](P0_MCP_ASSESSMENT.md)。全程未改任何用户设置、未复制密钥、未关闭任何沙箱。
+**一句话结论**：直连桥接曾得到「有条件通过」：AGY 直连依赖 `BypassSandbox: true`（其默认终端沙箱拦全部网络），且 Codex 只验证了无头 CLI、桌面端未测。随后按用户要求补做了统一架构验证（V1–V5）并全部通过：**ChatGPT 桌面端与 Antigravity 桌面端都能通过宿主 MCP 接口接入同一个本地调度器原型，由调度器在自身进程环境中调用 Pi**，拿到正确标记、真实 Pi 会话、实际 Provider 与模型（`workbuddy` / `deepseek-v4.1-flash`）；该路径**不使用 `BypassSandbox`**、不扩大宿主权限。详见 [P0_MCP_VERIFICATION.md](P0_MCP_VERIFICATION.md)。全程未改任何宿主沙箱/权限设置，未复制密钥；临时 MCP 配置与授权已恢复。
 
 ## 一、分步结果
 
@@ -78,7 +78,8 @@
 - 按用户要求，P0 验收结论由「通过」改为**有条件通过**：AGY 默认沙箱路径只能证明启动到了「连接」一步（模型请求被拦），不能证明默认沙箱下可派活；`BypassSandbox: true` 只作为现有工作流已有机制的实测证据，新项目不默认依赖。
 - 用户实际使用的 **ChatGPT 桌面端**尚未验证：本机终端脚本未获 macOS 辅助访问权限，无法自动驱动桌面端；列为补充 P0 验证项 V3，需用户手动发一条测试消息或授权辅助访问。
 - 统一架构改为：**A（Codex 桌面端 / AGY 桌面端）→ 宿主 MCP 工具 → 本地调度器（独立进程、自身环境）→ Pi**；两边一致，不依赖 `BypassSandbox`、不扩大宿主权限；原 `oil-delegate` 保持不变。
-- 可行性评估、实测到的 MCP 加载程度与建议的补充验证项（V1–V7）见 [P0_MCP_ASSESSMENT.md](P0_MCP_ASSESSMENT.md)。**在用户确认并完成补充 P0 验证前，不进入 P1。**
+- 可行性评估、实测到的 MCP 加载程度与建议的补充验证项（V1–V7）见 [P0_MCP_ASSESSMENT.md](P0_MCP_ASSESSMENT.md)。
+- **补充验证（V1–V5）已全部通过**，完整证据与清理结果见 [P0_MCP_VERIFICATION.md](P0_MCP_VERIFICATION.md)：V1 最小 MCP 调度器；V2 AGY 经 MCP 派活（真实会话 `01a29256-1ed5-7106-836b-b1ecfc0e30ec`）；V3 ChatGPT 桌面端经 MCP 派活（用户手动操作 + 批准，真实会话 `01a2925c-99ac-71c6-a66d-d49bf5c1771e`）；V4 审批/拒绝边界；V5 MCP 链路上重跑写入/续接/提问/取消。两宿主均为「首次工具调用需用户批准，批准后按授权放行」，未使用 `BypassSandbox`。
 
 ## 六、限制、注意事项与待确认项
 

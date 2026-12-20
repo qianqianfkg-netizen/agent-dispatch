@@ -1,0 +1,23 @@
+{
+  "task_id": "p0-2b246ab0",
+  "status": "completed",
+  "session_id": "01a29256-1ed5-7106-836b-b1ecfc0e30ec",
+  "provider": "workbuddy",
+  "model": "deepseek-v4.1-flash",
+  "result": "ADP0-5e982733",
+  "error": null,
+  "question": null,
+  "aborted": false,
+  "cwd": "/tmp/adp0/agy-task",
+  "mode": "read",
+  "created_at": 1797751447.08,
+  "updated_at": 1797751452.021,
+  "history": [
+    {
+      "at": 1797751447.08,
+      "mode": "read",
+      "resumed": false,
+      "prompt": "读取文件 /tmp/adp0/shared/marker.txt 并只回复文件中的内容。"
+    }
+  ]
+}

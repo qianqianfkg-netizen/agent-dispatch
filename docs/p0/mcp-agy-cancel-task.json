@@ -1,0 +1,23 @@
+{
+  "task_id": "p0-2c22e02d",
+  "status": "aborted",
+  "session_id": "01a29257-b3e3-76bf-971b-9c7a36a3e205",
+  "provider": "workbuddy",
+  "model": "deepseek-v4.1-flash",
+  "result": "",
+  "error": null,
+  "question": null,
+  "aborted": true,
+  "cwd": "/tmp/adp0/agy-task",
+  "mode": "bash",
+  "created_at": 1797751550.798,
+  "updated_at": 1797751567.045,
+  "history": [
+    {
+      "at": 1797751550.799,
+      "mode": "bash",
+      "resumed": false,
+      "prompt": "请只运行这一条 bash 命令，等它结束后回复 \"CANCELTEST-DONE\"：sleep 10; echo after > cancel-target.txt 。不要做其他操作。"
+    }
+  ]
+}

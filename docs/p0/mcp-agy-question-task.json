@@ -1,0 +1,23 @@
+{
+  "task_id": "p0-fbdeb79b",
+  "status": "completed",
+  "session_id": "01a29257-7338-7481-bc1e-864f6b1f0760",
+  "provider": "workbuddy",
+  "model": "deepseek-v4.1-flash",
+  "result": "QREPLY:Beta",
+  "error": null,
+  "question": null,
+  "aborted": false,
+  "cwd": "/tmp/adp0/agy-task",
+  "mode": "ask",
+  "created_at": 1797751534.272,
+  "updated_at": 1797751548.306,
+  "history": [
+    {
+      "at": 1797751534.272,
+      "mode": "ask",
+      "resumed": false,
+      "prompt": "请调用 ask_user_question 工具问用户一个问题：question=\"请选择 P0MCP-09326f88 的演练选项？\"，header=\"演练选择\"，options=[{\"label\":\"Alpha\",\"description\":\"选择 Alpha\"},{\"label\":\"Beta\",\"description\":\"选择 Beta\"}]。拿到用户回答后，只回复 \"QREPLY:<用户"
+    }
+  ]
+}
