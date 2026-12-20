@@ -1,6 +1,6 @@
 # P3 报告：Bug 修复、独立审查与自动返工（含 NEEDS_CHANGES 整改）
 
-日期：2026-12-20 · 状态：**P3 第二次整改完成，待复审**（确定性测试 24/24 + P2 回归 4/4；真实 Pi 隔离全流程证据复用 `p2-9e5ade35`，本轮未新增模型调用）
+日期：2026-12-20 · 状态：**P3 第三次整改完成，待复审**（确定性测试 33/33 + P2 回归 4/4；真实 Pi 隔离全流程证据复用 `p2-9e5ade35`，本轮未新增模型调用、未改宿主权限/沙箱）
 
 ## 一、交付内容
 
@@ -72,3 +72,29 @@
 - `python3.12 tests/test_p3_scheduler.py`：**24/24 通过**（原有 13 条全部保留 + 新增 11 条整改反向/正向用例）。
 - `python3.12 tests/test_p2_scheduler.py`：**4/4 通过**。
 - 真实 Pi 正向闭环证据复用：`docs/p3/live-task.json` / `live-output.txt`（任务 `p2-9e5ade35`，修复→真实 B2 NEEDS_CHANGES→返工→真实 B2 PASS），本轮未重复消耗模型额度。
+
+
+## 五、第三次复审 NEEDS_CHANGES 整改记录（2026-12-20）
+
+本轮保留已通过的会话身份校验、暂停选项白名单、内容指纹与完成状态修复；继续离线整改与反向回归，未调用真实模型、未修改宿主权限或绕过沙箱。
+
+| 审查问题 | 修复内容 | 反向/正向测试 |
+|---|---|---|
+| 允许范围明确匹配，禁止关键词扩大；先查范围再快验 | `scope_allows` 仅接受明确全项目标记（精确等于 `项目目录内/项目目录/全项目/*/all/project`）或显式路径/glob 列表，不再因字符串包含“项目目录”放行；`_after_b1` 先检查改动是否越界（越界即暂停 `scope_expansion_required`，不执行快验/审查），通过后才运行隔离快验 | `test_scope_keyword_does_not_expand_and_scope_checked_before_verify`（含关键词的范围不放行；越界时 `verification` 仍为 None，验证失败命令不执行） |
+| 区分快验状态；无隔离能力暂停不降级 | `run_verify` 明确返回 `status`：`unconfigured`（未配置）、`isolation_unavailable`（宿主无有效沙箱隔离，未执行命令）、`cannot_start`（副本创建/启动失败）、`failed`（执行退出非 0/超时）、`passed`；macOS 使用既有 `sandbox-exec` 限制写入副本外路径，无隔离能力时**不再降级直接执行**；调度器映射 `verification_missing` / `verification_isolation_unavailable` / `verification_unavailable` / `verification_failed` 并暂停 | `test_verify_statuses_and_no_silent_degradation`（五种状态单测；无沙箱时命令未执行、原项目无写入）；`test_no_isolation_pauses_and_never_degrades_in_scheduler`（进程内 mock 宿主无沙箱：暂停且不进入审查）；`test_verify_absolute_path_cannot_pollute_project` |
+| 无改动但已配置快验且无法执行不得完成 | `_after_b1` 无代码改动分支也执行已配置快验：`failed`/`isolation_unavailable`/`cannot_start` 均暂停，不得进入 `NO_CODE_CHANGES` 完成；仅未配置快验或快验通过时才允许无改动跳过审查 | `test_no_changes_with_configured_verify_failure_cannot_complete`；`test_no_isolation_pauses_and_never_degrades_in_scheduler`（无改动 + 快验无法执行 → 暂停、无 final_brief） |
+| 严格识别大小写/空格等变体冲突结论 | `parse_review_verdict` 用大小写不敏感的 `review[\s_]*verdict\s*[:：]` 扫描全文，任何变体行出现多于一行即无效；首行必须精确 `REVIEW_VERDICT: (PASS|NEEDS_CHANGES|CANNOT_VERIFY)`（要求标准大写与单空格、英文冒号） | `test_strict_review_verdict_parser` 新增大小写、双空格、空格变体冒号、全角冒号、`REVIEW VERDICT:`、第二行小写冲突等断言；`test_conflicting_verdict_text_pauses_review` |
+| 修复改动归属（预先删除/同文件用户修改/重命名源） | `git_snapshot` 对 `R` 重命名记录源路径为删除项；`git_delta` 预先不存在的路径不再归为任务删除，重命名源归 `deleted`、目标归 `added`；`save_baseline_files` 保存派活前脏/未跟踪文件副本，`diff_evidence_text` 相对基线副本生成差异，用户原有同文件修改不再显示为本任务增删 | `test_preexisting_deleted_file_not_attributed`；`test_rename_source_attributed_as_deleted_and_dest_added`；`test_same_file_preexisting_user_edit_not_attributed_in_review_diff`（审查提示含 `+TASK_EDIT_LINE`，不含 `+/-USER_EDIT_LINE`）；`test_deleted_file_attribution_and_preexisting_dirty_untouched` |
+| 继续返工仅允许额外一轮，保留累计/历史/各轮证据 | `rework_rounds` 不再清零；`max_rework_rounds` 默认 2，`continue_rework` 仅在未使用过时提供，授权后 `max_rework_rounds = 当前已返工数 + 1`、`continue_rework_used=true`；新增 `rework_history` 记录每轮问题、修复前后变更指纹/摘要、验证前后状态、会话/Provider/模型；`review_history` 保留每轮问题 | `test_no_progress_continue_rework_decision_works`（累计 rounds=2、2 条返工证据、历史问题保留）；`test_continue_rework_only_allows_one_extra_round_and_keeps_history`（额外一轮后再次暂停且不再提供 continue_rework；累计 rework=2、review=3、rework_history=2，无多余启动） |
+| 每次启动执行器前重新检查 Skill | `scheduler._start_pi` 新增 `_pre_start_skill_check` 钩子（在任何 B1 初次/返工/切 Provider 启动前执行）；P3 每次重读 bugfix/review Skill 的 `exists/readable/sha256`，缺失或不可读直接 `failed` 且不启动、不记录加载成功；B2 `_run_review_round` 与 `_run_review_pi` 启动前再次刷新检查 review Skill | `test_skill_rechecked_before_each_executor_start`（B1 返工前 bugfix Skill 消失 → 仅 B1+审查1 启动、无返工 prompt/写入；B1 完成后 review Skill 消失 → 仅 B1 启动、无 b2 skills_loaded、暂停 `review_skill_missing`） |
+
+### 宿主环境限制与代码缺陷区分
+
+- 本机 macOS 具备 `/usr/bin/sandbox-exec`，验证隔离使用既有系统沙箱能力，未修改任何宿主权限或安全设置。
+- `isolation_unavailable` 的测试通过 mock `p3_helpers._sandbox_command` 模拟「宿主无有效沙箱能力」环境限制；代码行为是暂停而非静默降级，属于对宿主限制的显式处理，不是代码缺陷。若在无该能力的宿主运行，快验会按设计暂停并交 A 决定。
+
+### 回归结果
+
+- `python3.12 tests/test_p3_scheduler.py`：**33/33 通过**（原有 24 条保留 + 新增 9 条）。
+- `python3.12 tests/test_p2_scheduler.py`：**4/4 通过**。
+- 未重复调用真实模型；复用 `docs/p3/live-task.json`（`p2-9e5ade35`）真实 Pi 正向闭环证据。未推送、未进入 P4。

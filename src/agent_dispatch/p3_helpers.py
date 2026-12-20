@@ -2,6 +2,7 @@
 """P3 helpers: git baseline/delta, isolated quick verification, skill hashing, review helpers."""
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -136,7 +137,13 @@ def git_snapshot(repo: Path) -> dict[str, Any]:
             status_code = item[:2]
             path = item[3:] if len(item) > 3 else ""
             if status_code[0] in ("R", "C"):
-                i += 1  # skip rename source path
+                old_path = items[i + 1] if i + 1 < len(items) else ""
+                i += 1  # consume rename/copy source path
+                if status_code[0] == "R" and old_path and _safe_rel(old_path):
+                    entries[old_path] = {
+                        "status": " D", "exists": False, "symlink": False, "hash": None,
+                        "renamed_source": True,
+                    }
             if path:
                 entry = _entry_of(repo, path, status_code)
                 if entry is not None:
@@ -165,7 +172,14 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
         b = base_entries.get(path)
         c = cur_entries.get(path)
         exists_now = _file_exists_inside(repo, path)
-        if c is not None and (not c.get("exists") or "D" in str(c.get("status", ""))) and not exists_now:
+        if not exists_now:
+            if b is None:
+                if c is not None:
+                    deleted.add(path)
+                continue
+            if not b.get("exists"):
+                # 派活前就已删除/不存在：不归属于本任务
+                continue
             deleted.add(path)
             continue
         if b is None and c is not None:
@@ -175,22 +189,16 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
             else:
                 added.add(path)
         elif b is not None and c is None:
-            if exists_now:
-                if b.get("hash") != _current_content_hash(repo, path):
-                    modified.add(path)
-            else:
-                deleted.add(path)
+            if b.get("hash") != _current_content_hash(repo, path) or not b.get("exists"):
+                modified.add(path)
         elif b is not None and c is not None:
             cur_hash = _current_content_hash(repo, path)
-            if b.get("hash") != c.get("hash") or b.get("exists") != c.get("exists") or b.get("symlink") != c.get("symlink"):
-                if not exists_now:
-                    deleted.add(path)
-                else:
+            if (b.get("hash") != c.get("hash") or b.get("exists") != c.get("exists")
+                    or b.get("symlink") != c.get("symlink") or b.get("status") != c.get("status")):
+                if b.get("hash") != cur_hash or not b.get("exists"):
                     modified.add(path)
-            elif c.get("exists") is False or cur_hash == "deleted":
+            elif cur_hash == "deleted":
                 deleted.add(path)
-            elif b.get("status") != c.get("status") and b.get("hash") is None:
-                modified.add(path)
     head_before = baseline.get("head")
     head_after = current.get("head")
     committed_diff = ""
@@ -250,13 +258,13 @@ def changes_summary(changes: dict[str, Any]) -> str:
 
 
 def scope_allows(allowed_scope: str | None, rel_path: str, approved: list[str] | None = None) -> bool:
-    """判断改动文件是否在允许范围内；默认「项目目录内」放行整个项目。"""
+    """明确匹配允许范围：仅精确全项目标记或显式路径/glob 放行；禁止因包含关键词而扩大授权。"""
     if not _safe_rel(rel_path):
         return False
     if rel_path in (approved or []):
         return True
     scope = (allowed_scope or "").strip()
-    if scope == "" or scope in ("*", "all", "project") or "项目目录" in scope or "全项目" in scope:
+    if scope in {"项目目录内", "项目目录", "全项目", "*", "all", "project"}:
         return True
     cleaned = scope
     for word in ("仅允许修改", "只允许修改", "允许修改", "仅允许", "只允许", "允许", "修改范围", "范围", "仅限", "只限"):
@@ -266,8 +274,6 @@ def scope_allows(allowed_scope: str | None, rel_path: str, approved: list[str] |
         t = tok.strip().strip("`\"'")
         if not t:
             continue
-        if t in ("*", "全部", "所有", "所有文件"):
-            return True
         if t.startswith("./"):
             t = t[2:]
         t = t.rstrip("/")
@@ -282,6 +288,29 @@ def scope_allows(allowed_scope: str | None, rel_path: str, approved: list[str] |
         elif rel_path == pat or rel_path.startswith(pat + "/"):
             return True
     return False
+
+
+def save_baseline_files(repo: Path, snapshot: dict[str, Any], dest_dir: str | Path) -> int:
+    """保存派活前已有脏/未跟踪文件内容，便于产出相对基线的任务专属差异证据。"""
+    dest = Path(dest_dir)
+    entries = snapshot.get("entries") or {}
+    saved = 0
+    total = 0
+    for rel, entry in entries.items():
+        if not _safe_rel(rel) or entry.get("symlink") or not entry.get("exists"):
+            continue
+        text, _ = safe_read_text(repo, rel, limit=500_000)
+        if text is None:
+            continue
+        size = len(text.encode("utf-8"))
+        if total + size > 20_000_000 or saved >= 200:
+            continue
+        out = dest / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        saved += 1
+        total += size
+    return saved
 
 
 def safe_read_text(repo: Path, rel: str, limit: int = 1500) -> tuple[str | None, str]:
@@ -303,26 +332,50 @@ def safe_read_text(repo: Path, rel: str, limit: int = 1500) -> tuple[str | None,
         return None, f"读取失败: {exc}"
 
 
-def diff_evidence_text(repo: Path, changes: dict[str, Any]) -> str:
+def diff_evidence_text(repo: Path, changes: dict[str, Any], baseline_dir: str | Path | None = None) -> str:
     chunks: list[str] = []
-    tracked = [p for p in (changes.get("modified") or []) + (changes.get("deleted") or []) if _safe_rel(p)]
-    if tracked:
-        rc, out = _git(repo, "diff", "-U2", "--", *tracked)
-        if rc == 0 and out.strip():
-            chunks.append("已跟踪文件差异:\n" + out)
-    for path in changes.get("added") or []:
+    base_root = Path(baseline_dir) if baseline_dir else None
+    for path in changes.get("files") or []:
         if not _safe_rel(path):
-            chunks.append(f"新增文件 {path}: (非法路径，跳过)")
+            chunks.append(f"文件 {path}: (非法路径，跳过)")
             continue
-        text, reason = safe_read_text(repo, path, 1500)
-        if text is None:
-            chunks.append(f"新增文件 {path}: ({reason})")
-        else:
-            chunks.append(f"新增文件 {path}:\n{text}")
+        base_text: str | None = None
+        has_base = False
+        if base_root is not None:
+            bp = base_root / path
+            try:
+                if bp.is_file() and not bp.is_symlink() and bp.resolve().is_relative_to(base_root.resolve()):
+                    base_text = bp.read_text(encoding="utf-8", errors="replace")
+                    has_base = True
+            except Exception:
+                has_base = False
+        cur_text, reason = safe_read_text(repo, path, 4000)
+        if cur_text is None and not has_base and path in (changes.get("deleted") or []):
+            rc, out = _git(repo, "show", f"HEAD:{path}")
+            if rc == 0:
+                base_text = out
+                has_base = True
+                cur_text = ""
+        if cur_text is None and not has_base:
+            chunks.append(f"文件 {path}: ({reason or '无法读取'})")
+            continue
+        if has_base and cur_text is not None and base_text == cur_text:
+            continue
+        diff_lines = list(difflib.unified_diff(
+            (base_text or "").splitlines(),
+            (cur_text or "").splitlines(),
+            fromfile=f"{path} (baseline)",
+            tofile=f"{path} (now)",
+            lineterm="",
+        ))
+        diff_text = "\n".join(diff_lines).strip()
+        if diff_text:
+            chunks.append(f"文件 {path} 相对基线差异:\n{diff_text[:2500]}")
+        elif cur_text is None:
+            chunks.append(f"文件 {path}: ({reason or '已删除'})")
     if changes.get("committed_diff"):
-        chunks.append("任务期间提交差异:\n" + str(changes["committed_diff"]))
-    text = "\n\n".join(chunks)
-    return text[:MAX_DIFF_CHARS]
+        chunks.append("任务期间提交差异:\n" + str(changes["committed_diff"])[:2000])
+    return "\n\n".join(chunks)[:MAX_DIFF_CHARS]
 
 
 def _copy_isolated(project: Path, dest: Path) -> None:
@@ -356,67 +409,79 @@ def _sandbox_command(temp_root: Path, command: str) -> list[str] | None:
     return [sb, "-p", profile, "/bin/sh", "-c", command]
 
 
+def _verify_result(status: str, command: str | None, *, ran: bool = False, exit_code: int | None = None,
+                   output: str = "", duration_sec: float = 0.0, sandboxed: bool = False,
+                   isolated: bool = True, note: str | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "command": command, "status": status, "ran": ran, "exit_code": exit_code,
+        "output": output[-MAX_OUTPUT_CHARS:], "duration_sec": round(duration_sec, 2),
+        "isolated": isolated, "sandboxed": sandboxed,
+    }
+    if note:
+        data["note"] = note
+    return data
+
+
 def run_verify(project: Path, command: str | None, timeout_sec: int = 120) -> dict[str, Any]:
-    """在项目副本（临时目录）里执行快验；macOS 下用 sandbox-exec 禁止写入副本外路径。"""
-    if not command:
-        return {"command": None, "ran": False, "exit_code": None, "output": "", "note": "未配置验证命令",
-                "isolated": True, "sandboxed": False}
+    """隔离执行快验并明确区分：unconfigured / isolation_unavailable / cannot_start / failed / passed。"""
+    if not command or not str(command).strip():
+        return _verify_result("unconfigured", command, ran=False, isolated=True, note="未配置验证命令")
     temp_root = Path(tempfile.mkdtemp(prefix="adp-verify-"))
     work = temp_root / "work"
     started = time.time()
     try:
-        _copy_isolated(project, work)
+        sandbox_cmd = _sandbox_command(temp_root, command)
+        if sandbox_cmd is None:
+            return _verify_result(
+                "isolation_unavailable", command, ran=False, isolated=False, sandboxed=False,
+                output="当前宿主缺少有效沙箱隔离能力，禁止降级执行验证命令", duration_sec=time.time() - started,
+            )
+        try:
+            _copy_isolated(project, work)
+        except Exception as exc:
+            return _verify_result("cannot_start", command, ran=False, output=f"验证副本创建失败: {exc}",
+                                  duration_sec=time.time() - started, isolated=False, sandboxed=True)
         tmpdir = temp_root / "tmp"
         tmpdir.mkdir(exist_ok=True)
         env = dict(os.environ, TMPDIR=str(tmpdir), TMP=str(tmpdir), TEMP=str(tmpdir))
-        sandbox_cmd = _sandbox_command(temp_root, command)
-        if sandbox_cmd is None and str(project.resolve()) in command:
-            return {
-                "command": command, "ran": False, "exit_code": None,
-                "output": "验证隔离失败：当前环境无沙箱且命令引用了原项目绝对路径",
-                "duration_sec": round(time.time() - started, 2), "isolated": True, "sandboxed": False,
-            }
-        if sandbox_cmd is not None:
+        try:
             proc = subprocess.run(sandbox_cmd, cwd=str(work), capture_output=True, text=True,
                                   timeout=timeout_sec, env=env)
-        else:
-            proc = subprocess.run(command, shell=True, cwd=str(work), capture_output=True, text=True,
-                                  timeout=timeout_sec, env=env)
+        except subprocess.TimeoutExpired:
+            return _verify_result("failed", command, ran=True, exit_code=None, output="TIMEOUT",
+                                  duration_sec=timeout_sec, sandboxed=True)
+        except Exception as exc:
+            return _verify_result("cannot_start", command, ran=False, output=f"验证命令无法启动: {exc}",
+                                  duration_sec=time.time() - started, sandboxed=True)
         output = (proc.stdout + proc.stderr).strip()
-        return {
-            "command": command, "ran": True, "exit_code": proc.returncode,
-            "output": output[-MAX_OUTPUT_CHARS:], "duration_sec": round(time.time() - started, 2),
-            "isolated": True, "sandboxed": sandbox_cmd is not None, "workdir": "temp-copy",
-        }
-    except subprocess.TimeoutExpired:
-        return {"command": command, "ran": True, "exit_code": None, "output": "TIMEOUT",
-                "duration_sec": timeout_sec, "isolated": True, "sandboxed": False}
-    except Exception as exc:
-        return {"command": command, "ran": False, "exit_code": None, "output": f"验证隔离执行失败: {exc}",
-                "duration_sec": round(time.time() - started, 2), "isolated": True, "sandboxed": False}
+        status = "passed" if proc.returncode == 0 else "failed"
+        return _verify_result(status, command, ran=True, exit_code=proc.returncode, output=output,
+                              duration_sec=time.time() - started, sandboxed=True)
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def verification_passed(verification: dict[str, Any] | None) -> bool:
-    return bool(verification and verification.get("ran") is True and verification.get("exit_code") == 0)
+    return bool(verification and verification.get("status") == "passed"
+                and verification.get("ran") is True and verification.get("exit_code") == 0)
 
 
 def parse_review_verdict(text: str) -> tuple[str | None, str]:
-    """严格解析审查结论：必须首行精确匹配；冲突/多行/前后多余内容/空 NEEDS_CHANGES 均视为无效。"""
+    """严格解析审查结论：首行必须精确 canonical；任何大小写/空格/全角冒号等变体或冲突行均判无效。"""
     raw = text or ""
     lines = raw.splitlines()
     nonempty = [(idx, line.strip()) for idx, line in enumerate(lines) if line.strip()]
     if not nonempty:
         return None, ""
     first_idx, first = nonempty[0]
-    match = re.fullmatch(r"REVIEW_VERDICT:\s*(PASS|NEEDS_CHANGES|CANNOT_VERIFY)\s*", first)
+    verdict_like = re.compile(r"review[\s_]*verdict\s*[:：]", re.IGNORECASE)
+    verdict_lines = [line for line in lines if verdict_like.search(line)]
+    if len(verdict_lines) != 1:
+        return None, ""
+    match = re.fullmatch(r"REVIEW_VERDICT: (PASS|NEEDS_CHANGES|CANNOT_VERIFY)", first)
     if match is None:
         return None, ""
     verdict = match.group(1)
-    verdict_lines = [line for line in lines if "REVIEW_VERDICT:" in line]
-    if len(verdict_lines) != 1:
-        return None, ""
     issues = "\n".join(lines[first_idx + 1:]).strip()
     if verdict == "NEEDS_CHANGES" and not issues:
         return None, ""

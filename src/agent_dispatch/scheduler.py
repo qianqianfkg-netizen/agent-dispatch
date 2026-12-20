@@ -341,6 +341,9 @@ class Scheduler:
     def _on_pi_session_ready(self, task: dict[str, Any], extra_args: list[str]) -> None:
         pass
 
+    def _pre_start_skill_check(self, task: dict[str, Any]) -> str | None:
+        return None
+
     def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
         return False
 
@@ -370,6 +373,13 @@ class Scheduler:
         return None, "会话身份校验失败：等待 get_state 响应超时，未发送任务"
 
     def _start_pi(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
+        skill_error = self._pre_start_skill_check(task)
+        if skill_error is not None:
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = skill_error
+            self._save(task)
+            return
         extra_args = self._extra_pi_args(task)
         args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *extra_args]
         if self.cfg.session_dir:
