@@ -8,8 +8,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-import p3_helpers as h
-from scheduler import PiRpc, Scheduler, _now
+if __package__:
+    from . import p3_helpers as h, p3_evidence as evidence
+    from .scheduler import PiRpc, Scheduler, SchedulerConfig, _now
+else:
+    import p3_helpers as h
+    import p3_evidence as evidence
+    from scheduler import PiRpc, Scheduler, SchedulerConfig, _now
 
 BUGFIX_TYPES = {"bugfix", "bug_fix", "bug"}
 REVIEW_TIMEOUT_SEC = 180.0
@@ -19,21 +24,29 @@ PAUSE_REASONS = {
     "review_session_not_independent", "review_mutated_worktree", "review_no_progress",
     "session_missing", "scope_expansion_required", "rework_no_changes",
     "verification_isolation_unavailable", "verification_unavailable",
+    "invalid_scope", "evidence_unavailable",
 }
 
 
 class P3Scheduler(Scheduler):
+    def __init__(self, config: SchedulerConfig):
+        super().__init__(config)
+        self._baselines: dict[str, dict[str, bytes]] = {}
+
+    def _save(self, task: dict[str, Any]) -> None:
+        if task["status"] in ("failed", "cancelled", "completed"):
+            self._baselines.pop(task["id"], None)
+        super()._save(task)
+
     def _needs_bugfix_skill(self, task: dict[str, Any]) -> bool:
         return task.get("task_type") in BUGFIX_TYPES
 
     # ------------------------------------------------------------------ hooks
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
-        project = Path(task["project"])
         task["review_skill"] = h.skill_info(self.cfg.review_skill_path)
         if self._needs_bugfix_skill(task):
             task["bugfix_skill"] = h.skill_info(self.cfg.bugfix_skill_path)
         task["verify_command"] = args.get("verify_command")
-        task["baseline"] = h.git_snapshot(project)
         task["p3_enabled"] = True
         task["p3_finalized"] = False
         task["p3_stage"] = "b1"
@@ -48,11 +61,11 @@ class P3Scheduler(Scheduler):
         task["max_rework_rounds"] = 2
         task["continue_rework_used"] = False
         task["rework_history"] = []
-        baseline_dir = self.cfg.state_dir / "baselines" / task["id"]
-        task["baseline_dir"] = str(baseline_dir)
-        h.save_baseline_files(project, task["baseline"], baseline_dir)
 
     def _preflight(self, task: dict[str, Any]) -> None:
+        if not evidence.scope_patterns(task["allowed_scope"]):
+            self._pause(task, "invalid_scope", "允许范围无法明确解析，请用相对路径数组重新派活")
+            return
         if self._needs_bugfix_skill(task):
             skill = task.get("bugfix_skill") or {}
             if not (skill.get("exists") and skill.get("readable") and skill.get("sha256")):
@@ -88,6 +101,11 @@ class P3Scheduler(Scheduler):
         task["review_skill"] = review
         if not (review.get("exists") and review.get("readable") and review.get("sha256")):
             return "oil-code-review Skill 缺失或不可读，禁止启动执行器"
+        if "baseline" not in task:
+            project = Path(task["project"])
+            baseline = h.git_snapshot(project)
+            task["baseline"] = baseline
+            self._baselines[task["id"]] = evidence.capture_baseline(project, baseline, task["allowed_scope"])
         return None
 
     def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
@@ -186,13 +204,16 @@ class P3Scheduler(Scheduler):
         task["had_code_changes"] = True
         # 1) 先检查允许范围，越界时不得执行快验或审查
         approved = task.get("scope_approved_files") or []
-        out_of_scope = [p for p in changes["files"] if not h.scope_allows(task.get("allowed_scope"), p, approved)]
+        out_of_scope = [p for p in changes["files"] if not evidence.scope_allows(task.get("allowed_scope"), p, approved)]
         if out_of_scope:
             task["out_of_scope"] = out_of_scope
             self._pause(task, "scope_expansion_required",
                         f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
             return
         task["out_of_scope"] = None
+        if any(evidence.sensitive_path(path) for path in changes["files"]):
+            self._pause(task, "evidence_unavailable", "改动包含敏感文件，已暂停快验和审查")
+            return
         # 2) 再进行隔离快验
         verification = h.run_verify(project, task.get("verify_command"))
         task["verification"] = verification
@@ -239,7 +260,8 @@ class P3Scheduler(Scheduler):
             f"真实改动: {h.changes_summary(changes)}",
             f"改动文件: {json.dumps(changes.get('files') or [], ensure_ascii=False)}",
             f"验证证据: {verify_text}",
-            "差异/证据片段:\n" + h.diff_evidence_text(project, changes, task.get("baseline_dir")),
+            "差异/证据片段:\n" + evidence.diff_evidence_text(
+                project, changes, task["baseline"], self._baselines.get(task["id"])),
         ]
         if previous_issues:
             parts.append("上一轮审查问题（复审聚焦相关改动及关联风险）:\n" + previous_issues[:2000])
@@ -350,9 +372,12 @@ class P3Scheduler(Scheduler):
         forbidden = set(prior_sessions)
         if b1_session:
             forbidden.add(str(b1_session))
-        review = self._run_review_pi(project, str(provider), str(model),
-                                     self._review_prompt(task, project, changes, previous_issues),
-                                     forbidden)
+        try:
+            prompt = self._review_prompt(task, project, changes, previous_issues)
+        except evidence.EvidenceUnavailable as error:
+            self._pause(task, "evidence_unavailable", str(error))
+            return
+        review = self._run_review_pi(project, str(provider), str(model), prompt, forbidden)
         if review.get("skill_invalid"):
             self._save(task)
             self._pause(task, "review_skill_missing", "oil-code-review Skill 缺失或不可读，未启动审查")
@@ -418,7 +443,7 @@ class P3Scheduler(Scheduler):
                 self._pause(task, "verification_failed", "快验未通过/未运行，审查 PASS 不得放行")
                 return
             approved = task.get("scope_approved_files") or []
-            out_of_scope = [p for p in changes["files"] if not h.scope_allows(task.get("allowed_scope"), p, approved)]
+            out_of_scope = [p for p in changes["files"] if not evidence.scope_allows(task.get("allowed_scope"), p, approved)]
             if out_of_scope:
                 task["out_of_scope"] = out_of_scope
                 self._save(task)
@@ -561,7 +586,7 @@ class P3Scheduler(Scheduler):
             return
         if changes.get("files"):
             approved = task.get("scope_approved_files") or []
-            out_of_scope = [p for p in changes["files"] if not h.scope_allows(task.get("allowed_scope"), p, approved)]
+            out_of_scope = [p for p in changes["files"] if not evidence.scope_allows(task.get("allowed_scope"), p, approved)]
             if out_of_scope:
                 task["out_of_scope"] = out_of_scope
                 self._pause(task, "scope_expansion_required",

@@ -39,7 +39,11 @@ TOOL_SPEC = {
             "verify_command": {"type": "string"},
             "acceptance": {"type": ["string", "array"], "items": {"type": "string"}},
             "task_type": {"type": "string"},
-            "allowed_scope": {"type": "string"},
+            "allowed_scope": {
+                "type": ["string", "array"], "items": {"type": "string"}, "minItems": 1,
+                "description": "Allowed relative paths or globs. Prefer an array, e.g. [src/app.py, tests/**]. "
+                               "Omit for the entire project. Do not include exclusions or prose.",
+            },
             "executor": {"type": "string"},
             "model": {"type": "string"},
             "provider": {"type": "string"},

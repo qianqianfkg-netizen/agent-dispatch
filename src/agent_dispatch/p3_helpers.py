@@ -2,8 +2,6 @@
 """P3 helpers: git baseline/delta, isolated quick verification, skill hashing, review helpers."""
 from __future__ import annotations
 
-import difflib
-import fnmatch
 import hashlib
 import json
 import os
@@ -16,9 +14,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import p3_evidence as evidence
+else:
+    import p3_evidence as evidence
+
+# Preserve existing callers of the helper API.
+scope_allows = evidence.scope_allows
+diff_evidence_text = evidence.diff_evidence_text
+
 OIL_BUG_FIX_SKILL = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
 OIL_CODE_REVIEW_SKILL = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
-MAX_DIFF_CHARS = 4000
 MAX_OUTPUT_CHARS = 1500
 IGNORED_DIRS = {
     ".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache",
@@ -48,15 +54,8 @@ def _git(repo: Path, *args: str) -> tuple[int, str]:
         return 1, ""
 
 
-def _safe_rel(rel: str) -> bool:
-    if not rel:
-        return False
-    p = Path(rel)
-    return not p.is_absolute() and ".." not in p.parts
-
-
 def _file_exists_inside(repo: Path, rel: str) -> bool:
-    if not _safe_rel(rel):
+    if not evidence.safe_rel(rel):
         return False
     fp = repo / rel
     try:
@@ -70,7 +69,7 @@ def _file_exists_inside(repo: Path, rel: str) -> bool:
 
 def _entry_of(repo: Path, rel: str, status: str) -> dict[str, Any] | None:
     """记录文件指纹；符号链接只记录链接目标文本，绝不读取/哈希项目外目标。"""
-    if not _safe_rel(rel):
+    if not evidence.safe_rel(rel):
         return None
     fp = repo / rel
     try:
@@ -139,7 +138,7 @@ def git_snapshot(repo: Path) -> dict[str, Any]:
             if status_code[0] in ("R", "C"):
                 old_path = items[i + 1] if i + 1 < len(items) else ""
                 i += 1  # consume rename/copy source path
-                if status_code[0] == "R" and old_path and _safe_rel(old_path):
+                if status_code[0] == "R" and old_path and evidence.safe_rel(old_path):
                     entries[old_path] = {
                         "status": " D", "exists": False, "symlink": False, "hash": None,
                         "renamed_source": True,
@@ -167,7 +166,7 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
     deleted: set[str] = set()
     all_paths = set(base_entries) | set(cur_entries)
     for path in sorted(all_paths):
-        if not _safe_rel(path):
+        if not evidence.safe_rel(path):
             continue
         b = base_entries.get(path)
         c = cur_entries.get(path)
@@ -201,16 +200,15 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
                 deleted.add(path)
     head_before = baseline.get("head")
     head_after = current.get("head")
-    committed_diff = ""
     if head_before and head_after and head_before != head_after:
-        rc, names = _git(repo, "diff", "--name-status", f"{head_before}..{head_after}")
+        rc, names = _git(repo, "diff", "--name-status", "--no-renames", f"{head_before}..{head_after}")
         if rc == 0:
             for line in names.splitlines():
                 parts = line.split("\t")
                 if len(parts) < 2:
                     continue
                 code, path = parts[0], parts[-1]
-                if not _safe_rel(path):
+                if not evidence.safe_rel(path):
                     continue
                 if code.startswith("A"):
                     added.add(path)
@@ -224,7 +222,6 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
                     modified.add(path)
                     added.discard(path)
                     deleted.discard(path)
-        _, committed_diff = _git(repo, "diff", f"{head_before}..{head_after}")
     content_hashes = {
         path: _current_content_hash(repo, path)
         for path in sorted(added | modified | deleted)
@@ -237,7 +234,7 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
         "deleted": sorted(deleted),
         "files": sorted(added | modified | deleted),
         "contentHashes": content_hashes,
-        "committed_diff": committed_diff[:MAX_DIFF_CHARS],
+        "committed_diff": "",  # Never persist raw diff text in task state.
     }
 
 
@@ -257,133 +254,12 @@ def changes_summary(changes: dict[str, Any]) -> str:
     return "；".join(parts) if parts else "无代码改动"
 
 
-def scope_allows(allowed_scope: str | None, rel_path: str, approved: list[str] | None = None) -> bool:
-    """明确匹配允许范围：仅精确全项目标记或显式路径/glob 放行；禁止因包含关键词而扩大授权。"""
-    if not _safe_rel(rel_path):
-        return False
-    if rel_path in (approved or []):
-        return True
-    scope = (allowed_scope or "").strip()
-    if scope in {"项目目录内", "项目目录", "全项目", "*", "all", "project"}:
-        return True
-    cleaned = scope
-    for word in ("仅允许修改", "只允许修改", "允许修改", "仅允许", "只允许", "允许", "修改范围", "范围", "仅限", "只限"):
-        cleaned = cleaned.replace(word, " ")
-    patterns: list[str] = []
-    for tok in re.split(r"[,，;；\s]+", cleaned):
-        t = tok.strip().strip("`\"'")
-        if not t:
-            continue
-        if t.startswith("./"):
-            t = t[2:]
-        t = t.rstrip("/")
-        if t:
-            patterns.append(t)
-    if not patterns:
-        return False
-    for pat in patterns:
-        if any(ch in pat for ch in "*?["):
-            if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(rel_path, pat + "/*"):
-                return True
-        elif rel_path == pat or rel_path.startswith(pat + "/"):
-            return True
-    return False
-
-
-def save_baseline_files(repo: Path, snapshot: dict[str, Any], dest_dir: str | Path) -> int:
-    """保存派活前已有脏/未跟踪文件内容，便于产出相对基线的任务专属差异证据。"""
-    dest = Path(dest_dir)
-    entries = snapshot.get("entries") or {}
-    saved = 0
-    total = 0
-    for rel, entry in entries.items():
-        if not _safe_rel(rel) or entry.get("symlink") or not entry.get("exists"):
-            continue
-        text, _ = safe_read_text(repo, rel, limit=500_000)
-        if text is None:
-            continue
-        size = len(text.encode("utf-8"))
-        if total + size > 20_000_000 or saved >= 200:
-            continue
-        out = dest / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8")
-        saved += 1
-        total += size
-    return saved
-
-
-def safe_read_text(repo: Path, rel: str, limit: int = 1500) -> tuple[str | None, str]:
-    """只在项目根内读取普通文件；拒绝绝对路径、`..`、符号链接与逃逸路径。"""
-    if not _safe_rel(rel):
-        return None, "非法路径"
-    fp = repo / rel
-    try:
-        if fp.is_symlink():
-            return None, "符号链接，跳过读取"
-        root = repo.resolve()
-        resolved = fp.resolve()
-        if not resolved.is_relative_to(root):
-            return None, "路径逃出项目目录，跳过读取"
-        if not fp.is_file():
-            return None, "非普通文件，跳过读取"
-        return fp.read_text(encoding="utf-8", errors="replace")[:limit], ""
-    except Exception as exc:
-        return None, f"读取失败: {exc}"
-
-
-def diff_evidence_text(repo: Path, changes: dict[str, Any], baseline_dir: str | Path | None = None) -> str:
-    chunks: list[str] = []
-    base_root = Path(baseline_dir) if baseline_dir else None
-    for path in changes.get("files") or []:
-        if not _safe_rel(path):
-            chunks.append(f"文件 {path}: (非法路径，跳过)")
-            continue
-        base_text: str | None = None
-        has_base = False
-        if base_root is not None:
-            bp = base_root / path
-            try:
-                if bp.is_file() and not bp.is_symlink() and bp.resolve().is_relative_to(base_root.resolve()):
-                    base_text = bp.read_text(encoding="utf-8", errors="replace")
-                    has_base = True
-            except Exception:
-                has_base = False
-        cur_text, reason = safe_read_text(repo, path, 4000)
-        if cur_text is None and not has_base and path in (changes.get("deleted") or []):
-            rc, out = _git(repo, "show", f"HEAD:{path}")
-            if rc == 0:
-                base_text = out
-                has_base = True
-                cur_text = ""
-        if cur_text is None and not has_base:
-            chunks.append(f"文件 {path}: ({reason or '无法读取'})")
-            continue
-        if has_base and cur_text is not None and base_text == cur_text:
-            continue
-        diff_lines = list(difflib.unified_diff(
-            (base_text or "").splitlines(),
-            (cur_text or "").splitlines(),
-            fromfile=f"{path} (baseline)",
-            tofile=f"{path} (now)",
-            lineterm="",
-        ))
-        diff_text = "\n".join(diff_lines).strip()
-        if diff_text:
-            chunks.append(f"文件 {path} 相对基线差异:\n{diff_text[:2500]}")
-        elif cur_text is None:
-            chunks.append(f"文件 {path}: ({reason or '已删除'})")
-    if changes.get("committed_diff"):
-        chunks.append("任务期间提交差异:\n" + str(changes["committed_diff"])[:2000])
-    return "\n\n".join(chunks)[:MAX_DIFF_CHARS]
-
-
 def _copy_isolated(project: Path, dest: Path) -> None:
     def ignore(directory: str, names: list[str]) -> list[str]:
         base = Path(directory)
         ignored: list[str] = []
         for name in names:
-            if name in IGNORED_DIRS:
+            if name in IGNORED_DIRS or evidence.sensitive_path(name):
                 ignored.append(name)
                 continue
             if (base / name).is_symlink():

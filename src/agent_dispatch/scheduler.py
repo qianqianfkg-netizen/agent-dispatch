@@ -617,7 +617,7 @@ class Scheduler:
             "id": task_id, "status": "created", "project": project,
             "user_request": str(args.get("user_request") or ""),
             "acceptance": acceptance or [], "task_type": args.get("task_type") or "general",
-            "allowed_scope": args.get("allowed_scope") or "项目目录内", "executor": args.get("executor") or "pi",
+            "allowed_scope": args.get("allowed_scope", "项目目录内"), "executor": args.get("executor") or "pi",
             "model": model, "locked_provider": args.get("provider") or None,
             "provider_order": args.get("provider_order"),
             "current_provider": None, "current_model": None, "actual_provider": None, "actual_model": None,
@@ -629,7 +629,7 @@ class Scheduler:
         self._prepare_task(task, args)
         self._preflight(task)
         self._save(task)
-        if task.get("status") == "failed":
+        if task.get("status") in ("failed", "blocked_needs_decision"):
             return self._snapshot(task)
         if task["executor"] != "pi":
             task["status"] = "failed"
