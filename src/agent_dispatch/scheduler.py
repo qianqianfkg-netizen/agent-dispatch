@@ -54,6 +54,8 @@ class SchedulerConfig:
     hub_query_script: str = HUB_QUERY_SCRIPT
     session_dir: str | None = None
     default_model: str = "deepseek-v4.1-flash"
+    bugfix_skill_path: str = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
+    review_skill_path: str = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
     routes: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_ROUTES))
     paid_fallbacks: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PAID_FALLBACKS))
 
@@ -62,7 +64,8 @@ class SchedulerConfig:
         cfg = cls(state_dir=Path(state_dir))
         if config_path:
             data = json.loads(Path(config_path).read_text(encoding="utf-8"))
-            for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model"):
+            for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model",
+                        "bugfix_skill_path", "review_skill_path"):
                 if key in data and data[key] is not None:
                     setattr(cfg, key, data[key])
             if "routes" in data:
@@ -114,6 +117,12 @@ class PiRpc:
         except Exception:
             try:
                 self.proc.kill()
+            except Exception:
+                pass
+        for stream in (self.proc.stdout, self.proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
             except Exception:
                 pass
 
@@ -320,14 +329,49 @@ class Scheduler:
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
         pass
 
+    def _preflight(self, task: dict[str, Any]) -> None:
+        pass
+
     def _initial_prompt(self, task: dict[str, Any]) -> str:
         return _compose_prompt(task)
 
     def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
         return []
 
+    def _on_pi_session_ready(self, task: dict[str, Any], extra_args: list[str]) -> None:
+        pass
+
+    def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
+        return False
+
+    def _wait_for_pi_session(self, task: dict[str, Any], rpc: PiRpc, rt: dict[str, Any],
+                             timeout: float = 15.0) -> tuple[str | None, str | None]:
+        """发送任务前先等 get_state 并校验会话身份；失败时绝不发送 prompt。"""
+        expected = rt.get("session_expected")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            recs, rt["cursor"] = rpc.snapshot(rt["cursor"])
+            for rec in recs:
+                if rec.get("type") == "response" and rec.get("command") == "get_state":
+                    if not rec.get("success"):
+                        return None, "会话身份校验失败：get_state 返回失败，未发送任务"
+                    data = rec.get("data") or {}
+                    sid = data.get("sessionId") or data.get("session_id")
+                    if not sid:
+                        return None, "会话身份校验失败：get_state 未返回会话号，未发送任务"
+                    if expected and sid != expected:
+                        rt["session_mismatch"] = {"expected": expected, "actual": sid}
+                        return None, f"会话身份校验失败（期望 {expected}，实际 {sid}），未发送任务"
+                    task["session_id"] = sid
+                    return sid, None
+            if rpc.proc.poll() is not None:
+                return None, "会话身份校验失败：Pi 进程在发送任务前退出，未发送任务"
+            time.sleep(0.05)
+        return None, "会话身份校验失败：等待 get_state 响应超时，未发送任务"
+
     def _start_pi(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
-        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *self._extra_pi_args(task)]
+        extra_args = self._extra_pi_args(task)
+        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *extra_args]
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
         expected_session = task.get("session_id") if resume else None
@@ -353,6 +397,16 @@ class Scheduler:
             "session_expected": expected_session, "session_mismatch": None,
         }
         rpc.send({"id": "state", "type": "get_state"})
+        sid, session_error = self._wait_for_pi_session(task, rpc, self._runtime[task["id"]])
+        if session_error is not None:
+            rpc.close()
+            self._rpcs.pop(task["id"], None)
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = session_error
+            self._save(task)
+            return
+        self._on_pi_session_ready(task, extra_args)
         rpc.send({"id": f"prompt-{task['id']}", "type": "prompt", "message": prompt})
         self._save(task)
         self._pump(task)
@@ -525,14 +579,16 @@ class Scheduler:
                 return
             kind = self._failure_kind_of(task)
             if kind is None:
+                done_rpc = self._rpcs.pop(task["id"], None)
+                if done_rpc is not None:
+                    done_rpc.close()
+                if self._handle_success(task, rt):
+                    return
                 # 只有 settled、未中止、有非空最终回复且实际模型校验通过才算完成
                 task["status"] = "completed"
                 task["result"] = rt["final_text"]
                 task["current_step"] = "completed"
                 task["error"] = None
-                done_rpc = self._rpcs.pop(task["id"], None)
-                if done_rpc is not None:
-                    done_rpc.close()
                 self._save(task)
                 return
             self._finish_failure(task, kind)
@@ -561,7 +617,10 @@ class Scheduler:
             "created_at": _now(), "updated_at": _now(),
         }
         self._prepare_task(task, args)
+        self._preflight(task)
         self._save(task)
+        if task.get("status") == "failed":
+            return self._snapshot(task)
         if task["executor"] != "pi":
             task["status"] = "failed"
             task["error"] = f"不支持的执行器：{task['executor']}（P2 仅支持 pi）"
@@ -660,7 +719,10 @@ class Scheduler:
                 return self._snapshot(task)
         if answer.startswith("change_model:"):
             model = answer.split(":", 1)[1]
-            if model in self.cfg.routes:
+            change_opt = next((opt for opt in options if opt.get("id") == "change_model"), None)
+            choices = change_opt.get("choices") if isinstance(change_opt, dict) else None
+            allowed = answer in ids or (change_opt is not None and isinstance(choices, list) and model in choices)
+            if allowed and model in self.cfg.routes:
                 task["model"] = model
                 task["locked_provider"] = None
                 task["provider_plan"] = []

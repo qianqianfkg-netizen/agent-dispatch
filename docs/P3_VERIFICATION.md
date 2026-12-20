@@ -1,6 +1,6 @@
 # P3 报告：Bug 修复、独立审查与自动返工（含 NEEDS_CHANGES 整改）
 
-日期：2026-12-20 · 状态：**P3 整改完成，待复审**（确定性测试 13/13 + P2 回归 4/4 + 真实 Pi 隔离全流程通过）
+日期：2026-12-20 · 状态：**P3 第二次整改完成，待复审**（确定性测试 24/24 + P2 回归 4/4；真实 Pi 隔离全流程证据复用 `p2-9e5ade35`，本轮未新增模型调用）
 
 ## 一、交付内容
 
@@ -48,3 +48,27 @@
 - 真实 Pi 审查文字质量仍是模型输出，可能因措辞/模型变化不同；编排层对 `REVIEW_VERDICT` 缺失/冲突/中断/会话无效均有暂停与反向测试兜底。
 - 真实 Pi 全流程只做了 1 次成功返工闭环（NEEDS_CHANGES→返工→PASS）；两轮无进展/中断/会话身份篡改等边界由确定性 fake Pi 反向测试覆盖。
 - 未进入 P4/P5（提问审批持久化、长任务/离线通知、DSH、跨宿主接管、成本统计）。
+
+
+## 四、第二次复审 NEEDS_CHANGES 整改记录（2026-12-20）
+
+本轮保留现有实现与真实 Pi 正向证据（`p2-9e5ade35`），只做离线整改与反向回归，未调用模型、未产生费用。
+
+### 1) 指定问题逐项修复
+
+| 审查问题 | 修复内容 | 反向/回归测试 |
+|---|---|---|
+| 先校验会话身份，再发送任务；异常会话零下发零写入 | `scheduler._start_pi` 启动 Pi 后只发 `get_state`，先由 `_wait_for_pi_session` 等待并校验会话号（续接必须匹配期望）；失败立即关闭进程、标记 `failed`，**不发送 prompt**；`_on_pi_session_ready` 成功后才记录 Skill 加载并下发任务；B2 `_run_review_pi` 同样先校验 `get_state` 且排除 B1/历史审查会话，异常时不发送审查 prompt | `test_resume_session_mismatch_fails_without_silent_new_session`（断言 prompt 数仅 B1+审查1、返工未下发、无 `edge.py` 写入）；`test_review_session_must_be_independent`（断言复用会话的 B2 无 prompt 下发） |
+| 返工恢复原始缺陷或快验失败时禁止无改动分支完成 | `_after_b1` 在无改动分支先判快验（失败→`verification_failed`），返工后无改动或曾有改动→`rework_no_changes`，不得走 `NO_CODE_CHANGES` 完成；`_finalize` 再次守卫 `rework_rounds>0/had_code_changes` 与快验必须通过 | `test_rework_restoring_bug_cannot_complete_via_no_changes`、`test_rework_restoring_bug_with_passing_verify_pauses_rework_no_changes` |
+| 暂停时严格限制可选操作，拒绝未提供的模型切换等选项 | P3 暂停决策只接受 `decision.options` 中列出的 id；非提供项（含 `change_model:*`、`authorize_paid:*`、任意文本）一律返回 `reply_error` 且不改任务/不启动调用；基础调度器 `change_model` 也必须命中选项 id 或该选项的 `choices` | `test_pause_rejects_unlisted_options_including_model_switch`、`test_scope_violation_pauses_and_requires_user_decision`（拒绝模型切换后继续有效决策） |
+| 验证执行边界（绝对路径污染原项目） | `run_verify` 在临时项目副本执行并用 macOS `sandbox-exec` 限制 `file-write*` 仅允许临时根目录（含 `/dev/null` 等）；无沙箱环境禁止命令引用原项目绝对路径；执行后清理临时目录 | `test_verify_absolute_path_cannot_pollute_project`（命令绝对路径写原项目 → 被拒，原项目无 `polluted.txt`，暂停不审查） |
+| 严格解析审查结论（冲突/空白/格式异常暂停） | `parse_review_verdict` 要求第一非空行严格匹配 `REVIEW_VERDICT: PASS|NEEDS_CHANGES|CANNOT_VERIFY`；全文仅允许一行 VERDICT；空白、前置文本、尾随多余 token、大小写错误、`NEEDS_CHANGES` 无问题正文均判无效 | `test_strict_review_verdict_parser`（10 组严格断言）、`test_conflicting_verdict_text_pauses_review`（冲突文本暂停 `review_unparseable_verdict`） |
+| 严格执行允许范围，扩大范围须交 A 决策 | 新增 `scope_allows`（默认「项目目录内」=整个项目；支持路径/前缀/glob/逗号列表）；`_after_b1` 与 `_finalize` 检查改动文件是否越界，越界即暂停 `scope_expansion_required` 并列出 `out_of_scope`，不进入审查；A 回复 `allow_scope_expansion` 后才继续验证/审查 | `test_scope_violation_pauses_and_requires_user_decision`（越界不审查、拒绝未提供选项、批准后完成） |
+| Skill 缺失或不可读禁止执行及记录加载成功 | `skill_info` 增加 `readable`（读取+sha256 成功）；`_preflight` 在派活前检查 bugfix/review Skill，缺失/不可读直接 `failed` 且不启动 Pi；去除 `_initial_prompt` 提前记录加载成功；B1 仅在会话校验成功后记录 `skills_loaded`，B2 仅在审查 prompt 真正下发后记录；Skill 路径支持 config 覆盖便于测试 | `test_missing_or_unreadable_skill_blocks_before_execution`（缺失 bugfix Skill 与 chmod 000 review Skill：零启动、零写入、无加载记录） |
+| 同步：改动归属/删除识别/内容指纹/提前标记完成 | `git_delta` 修正已跟踪文件删除（`deleted` 而非 `modified`）、含前置用户脏文件不归属（哈希比对）、新增 `contentHashes` 并纳入 `changes_fingerprint`（同文件内容变化改变指纹）；`_drive` 增加 `_handle_success` 钩子，P3 在 `_after_b1`/验证/审查完成前不写入 `completed`，只有 `_finalize` 成功后才标完成 | `test_deleted_file_attribution_and_preexisting_dirty_untouched`、`test_content_fingerprint_changes_avoid_false_no_progress`、`test_no_premature_completed_status_before_review` |
+
+### 2) 回归结果
+
+- `python3.12 tests/test_p3_scheduler.py`：**24/24 通过**（原有 13 条全部保留 + 新增 11 条整改反向/正向用例）。
+- `python3.12 tests/test_p2_scheduler.py`：**4/4 通过**。
+- 真实 Pi 正向闭环证据复用：`docs/p3/live-task.json` / `live-output.txt`（任务 `p2-9e5ade35`，修复→真实 B2 NEEDS_CHANGES→返工→真实 B2 PASS），本轮未重复消耗模型额度。

@@ -72,7 +72,7 @@ def next_index(name, length):
     return min(idx, max(0, length - 1))
 
 
-def emit_p3_files(files, symlinks=None):
+def emit_p3_files(files, symlinks=None, deletes=None):
     if isinstance(files, dict):
         for rel, content in files.items():
             path = Path(project) / rel
@@ -93,6 +93,15 @@ def emit_p3_files(files, symlinks=None):
                  "args": {"path": str(path)}})
             out({"type": "tool_execution_end", "toolCallId": f"s-{rel}", "toolName": "write",
                  "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False})
+    if isinstance(deletes, list):
+        for rel in deletes:
+            path = Path(project) / rel
+            if path.exists() or path.is_symlink():
+                path.unlink()
+            out({"type": "tool_execution_start", "toolCallId": f"d-{rel}", "toolName": "bash",
+                 "args": {"command": f"rm {rel}"}})
+            out({"type": "tool_execution_end", "toolCallId": f"d-{rel}", "toolName": "bash",
+                 "result": {"content": [{"type": "text", "text": "deleted"}]}, "isError": False})
 
 for line in sys.stdin:
     line = line.strip()
@@ -135,7 +144,7 @@ for line in sys.stdin:
                 isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 返工]" in message):
             steps = scenario["p3_b1_steps"]
             step = steps[next_index("b1", len(steps))]
-            emit_p3_files(step.get("write_files") or {}, step.get("symlinks") or {})
+            emit_p3_files(step.get("write_files") or {}, step.get("symlinks") or {}, step.get("delete_files") or [])
             text = step.get("final_text", "已完成修复")
             out({"type": "message_end", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": text}],

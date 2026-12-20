@@ -17,7 +17,7 @@ PAUSE_REASONS = {
     "verification_failed", "verification_missing", "review_skill_missing",
     "review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
     "review_session_not_independent", "review_mutated_worktree", "review_no_progress",
-    "session_missing",
+    "session_missing", "scope_expansion_required", "rework_no_changes",
 }
 
 
@@ -28,9 +28,9 @@ class P3Scheduler(Scheduler):
     # ------------------------------------------------------------------ hooks
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
         project = Path(task["project"])
-        task["review_skill"] = h.skill_info(h.OIL_CODE_REVIEW_SKILL)
+        task["review_skill"] = h.skill_info(self.cfg.review_skill_path)
         if self._needs_bugfix_skill(task):
-            task["bugfix_skill"] = h.skill_info(h.OIL_BUG_FIX_SKILL)
+            task["bugfix_skill"] = h.skill_info(self.cfg.bugfix_skill_path)
         task["verify_command"] = args.get("verify_command")
         task["baseline"] = h.git_snapshot(project)
         task["p3_enabled"] = True
@@ -42,42 +42,65 @@ class P3Scheduler(Scheduler):
         task["changes"] = None
         task["verification"] = None
         task["skills_loaded"] = []
+        task["scope_approved_files"] = []
+        task["had_code_changes"] = False
+
+    def _preflight(self, task: dict[str, Any]) -> None:
+        if self._needs_bugfix_skill(task):
+            skill = task.get("bugfix_skill") or {}
+            if not (skill.get("exists") and skill.get("readable") and skill.get("sha256")):
+                task["status"] = "failed"
+                task["current_step"] = "failed"
+                task["error"] = "oil-bug-fix Skill 缺失或不可读，禁止执行"
+                return
+        review = task.get("review_skill") or {}
+        if not (review.get("exists") and review.get("readable") and review.get("sha256")):
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = "oil-code-review Skill 缺失或不可读，禁止执行"
 
     def _initial_prompt(self, task: dict[str, Any]) -> str:
         prompt = super()._initial_prompt(task)
         if self._needs_bugfix_skill(task):
             skill = task.get("bugfix_skill") or {}
-            prompt += (
-                f"\n[bugfix Skill] 已通过 --skill 加载 oil-bug-fix（{skill.get('path')}，sha256={skill.get('sha256')}）。"
-                "最终报告必须明确写出：复现步骤/现象、根因、同类影响、修复前后证据、回归检查；"
-                "无法复现时说明依据与不确定性。不要执行 git add/commit/push。"
-            )
-            if not any(item.get("role") == "b1" for item in task.get("skills_loaded", [])):
-                task.setdefault("skills_loaded", []).append({"role": "b1", "skill": "oil-bug-fix", **skill})
+            if skill.get("exists") and skill.get("readable") and skill.get("sha256"):
+                prompt += (
+                    f"\n[bugfix Skill] 本轮通过 --skill 加载 oil-bug-fix（{skill.get('path')}，sha256={skill.get('sha256')}）。"
+                    "最终报告必须明确写出：复现步骤/现象、根因、同类影响、修复前后证据、回归检查；"
+                    "无法复现时说明依据与不确定性。不要执行 git add/commit/push。"
+                )
         return prompt
 
     def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
         if self._needs_bugfix_skill(task):
             skill = task.get("bugfix_skill") or {}
-            if skill.get("exists") and skill.get("path"):
+            if skill.get("exists") and skill.get("readable") and skill.get("sha256"):
                 return ["--skill", str(skill["path"])]
         return []
+
+    def _on_pi_session_ready(self, task: dict[str, Any], extra_args: list[str]) -> None:
+        if not self._needs_bugfix_skill(task):
+            return
+        skill = task.get("bugfix_skill") or {}
+        if "--skill" in extra_args and skill.get("sha256"):
+            if not any(item.get("role") == "b1" for item in task.get("skills_loaded", [])):
+                task.setdefault("skills_loaded", []).append({"role": "b1", "skill": "oil-bug-fix", **skill})
+
+    def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
+        if not task.get("p3_enabled") or task.get("p3_finalized"):
+            return False
+        task["result"] = rt["final_text"]
+        task["b1_result"] = rt["final_text"]
+        self._after_b1(task)
+        return True
 
     def _snapshot(self, task: dict[str, Any]) -> dict[str, Any]:
         snap = super()._snapshot(task)
         for key in ("final_brief", "changes", "verification", "review_history",
-                    "skills_loaded", "review_verdict", "rework_rounds"):
+                    "skills_loaded", "review_verdict", "rework_rounds", "out_of_scope", "scope_approved_files"):
             if key in task:
                 snap[key] = task[key]
         return snap
-
-    # ------------------------------------------------------------------ drive hook
-    def _drive(self, task: dict[str, Any]) -> None:
-        super()._drive(task)
-        if not task.get("p3_enabled") or task.get("p3_finalized"):
-            return
-        if task.get("status") == "completed":
-            self._after_b1(task)
 
     # ------------------------------------------------------------------ P3 stages
     def _after_b1(self, task: dict[str, Any]) -> None:
@@ -86,30 +109,49 @@ class P3Scheduler(Scheduler):
         current = h.git_snapshot(project)
         changes = h.git_delta(baseline, current, project)
         task["changes"] = changes
-        task["b1_result"] = task.get("result")
-        task["verification"] = h.run_verify(project, task.get("verify_command"))
+        task["b1_result"] = task.get("result") or task.get("b1_result")
+        verification = h.run_verify(project, task.get("verify_command"))
+        task["verification"] = verification
         task["p3_stage"] = "reviewing"
         task["status"] = "reviewing"
         task["current_step"] = "reviewing"
         self._save(task)
+        has_rework = task.get("rework_rounds", 0) > 0
         if not changes["files"]:
+            if verification.get("ran") and not h.verification_passed(verification):
+                self._pause(task, "verification_failed",
+                            f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
+                return
+            if has_rework or task.get("had_code_changes"):
+                self._pause(task, "rework_no_changes",
+                            "返工后相对基线无代码改动（可能恢复原始缺陷或撤销改动），不得标记完成")
+                return
             task["review_history"].append({
                 "round": 0, "verdict": "SKIPPED_NO_CODE_CHANGES", "issues": "",
                 "session_id": None, "worktree_unchanged": True, "changes_fp": h.changes_fingerprint(changes),
             })
             self._finalize(task, "NO_CODE_CHANGES")
             return
-        review_skill = task.get("review_skill") or {}
-        if not review_skill.get("exists"):
-            self._pause(task, "review_skill_missing", "oil-code-review Skill 不存在，无法启动独立审查")
-            return
-        verification = task.get("verification") or {}
+        task["had_code_changes"] = True
         if not verification.get("ran"):
             self._pause(task, "verification_missing", "未配置或无法执行快验，不能放行代码改动")
             return
         if not h.verification_passed(verification):
-            detail = f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}"
-            self._pause(task, "verification_failed", detail)
+            self._pause(task, "verification_failed",
+                        f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
+            return
+        approved = task.get("scope_approved_files") or []
+        out_of_scope = [p for p in changes["files"] if not h.scope_allows(task.get("allowed_scope"), p, approved)]
+        if out_of_scope:
+            task["out_of_scope"] = out_of_scope
+            self._pause(task, "scope_expansion_required",
+                        f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+            return
+        task["out_of_scope"] = None
+        review_skill = h.skill_info(self.cfg.review_skill_path)
+        task["review_skill"] = review_skill
+        if not (review_skill.get("exists") and review_skill.get("readable") and review_skill.get("sha256")):
+            self._pause(task, "review_skill_missing", "oil-code-review Skill 缺失或不可读，无法启动独立审查")
             return
         self._run_review_round(task, project, changes)
 
@@ -119,13 +161,14 @@ class P3Scheduler(Scheduler):
         verify_text = json.dumps({
             "command": verification.get("command"), "ran": verification.get("ran"),
             "exit_code": verification.get("exit_code"), "isolated": verification.get("isolated"),
-            "output": verification.get("output", "")[-800:],
+            "sandboxed": verification.get("sandboxed"), "output": verification.get("output", "")[-800:],
         }, ensure_ascii=False)
         parts = [
             "[Agent Dispatch 复核审查]",
             f"任务号: {task['id']}",
             f"原始需求: {task.get('user_request')}",
             f"允许范围: {task.get('allowed_scope')}",
+            f"已批准范围外文件: {json.dumps(task.get('scope_approved_files') or [], ensure_ascii=False)}",
             f"验收标准: {json.dumps(task.get('acceptance') or [], ensure_ascii=False)}",
             f"真实改动: {h.changes_summary(changes)}",
             f"改动文件: {json.dumps(changes.get('files') or [], ensure_ascii=False)}",
@@ -140,13 +183,15 @@ class P3Scheduler(Scheduler):
             "不得修改仓库或执行写操作。\n"
             "请逐条核对验收标准：任一验收项未满足、未被验证或与任务说明冲突，必须返回 NEEDS_CHANGES 并写明，"
             "不得以首轮限制、用户未要求等理由豁免验收标准。\n"
-            "最终回复第一行必须是以下之一：\nREVIEW_VERDICT: PASS\nREVIEW_VERDICT: NEEDS_CHANGES\nREVIEW_VERDICT: CANNOT_VERIFY\n"
+            "最终回复第一行必须严格为以下之一（不得有多余前缀或第二个 VERDICT 行）：\n"
+            "REVIEW_VERDICT: PASS\nREVIEW_VERDICT: NEEDS_CHANGES\nREVIEW_VERDICT: CANNOT_VERIFY\n"
             "若 NEEDS_CHANGES，每条问题写清：位置、影响、证据、验证办法；证据不足或未运行验证不得报 PASS。"
         )
         return "\n".join(parts)
 
-    def _run_review_pi(self, project: Path, provider: str, model: str, prompt: str) -> dict[str, Any]:
-        skill = h.OIL_CODE_REVIEW_SKILL
+    def _run_review_pi(self, project: Path, provider: str, model: str, prompt: str,
+                       forbidden_sessions: set[str]) -> dict[str, Any]:
+        skill = self.cfg.review_skill_path
         args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", model,
                 "--tools", "read,grep,find,ls", "--no-mcp", "--skill", skill]
         if self.cfg.session_dir:
@@ -159,19 +204,33 @@ class P3Scheduler(Scheduler):
         actual_model = None
         settled = False
         aborted = False
+        prompt_sent = False
         cursor = 0
         try:
             rpc.send({"id": "state", "type": "get_state"})
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                recs, cursor = rpc.snapshot(cursor)
+                for rec in recs:
+                    if rec.get("type") == "response" and rec.get("command") == "get_state" and rec.get("success"):
+                        data = rec.get("data") or {}
+                        session_id = data.get("sessionId") or data.get("session_id") or session_id
+                if session_id is not None or rpc.proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not session_id or session_id in forbidden_sessions:
+                rpc.close()
+                return {"session_id": session_id, "final_text": "", "error": "审查会话身份无效或复用了已有会话",
+                        "actual_provider": None, "actual_model": None, "settled": False, "aborted": False,
+                        "prompt_sent": False, "session_invalid": True}
             rpc.send({"id": "prompt-review", "type": "prompt", "message": prompt})
+            prompt_sent = True
             deadline = time.time() + REVIEW_TIMEOUT_SEC
             while time.time() < deadline:
                 recs, cursor = rpc.snapshot(cursor)
                 for rec in recs:
                     rtype = rec.get("type")
-                    if rtype == "response" and rec.get("command") == "get_state" and rec.get("success"):
-                        data = rec.get("data") or {}
-                        session_id = data.get("sessionId") or data.get("session_id") or session_id
-                    elif rtype == "message_end":
+                    if rtype == "message_end":
                         msg = rec.get("message") or {}
                         if msg.get("role") == "assistant":
                             actual_provider = msg.get("provider") or actual_provider
@@ -199,7 +258,7 @@ class P3Scheduler(Scheduler):
         return {
             "session_id": session_id, "final_text": final_text, "error": error,
             "actual_provider": actual_provider, "actual_model": actual_model,
-            "settled": settled, "aborted": aborted,
+            "settled": settled, "aborted": aborted, "prompt_sent": prompt_sent, "session_invalid": False,
         }
 
     def _run_review_round(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
@@ -210,15 +269,19 @@ class P3Scheduler(Scheduler):
             return
         previous_issues = task.get("current_review_issues")
         before = h.git_snapshot(project)
-        task["skills_loaded"].append({"role": "b2", "skill": "oil-code-review", **(task.get("review_skill") or {})})
-        self._save(task)
+        b1_session = task.get("session_id")
+        prior_sessions = {r.get("session_id") for r in task.get("review_history", []) if r.get("session_id")}
+        forbidden = set(prior_sessions)
+        if b1_session:
+            forbidden.add(str(b1_session))
         review = self._run_review_pi(project, str(provider), str(model),
-                                     self._review_prompt(task, project, changes, previous_issues))
+                                     self._review_prompt(task, project, changes, previous_issues),
+                                     forbidden)
+        if review.get("prompt_sent"):
+            task["skills_loaded"].append({"role": "b2", "skill": "oil-code-review", **(task.get("review_skill") or {})})
         after = h.git_snapshot(project)
         worktree_unchanged = before == after
         task["review_round"] = task.get("review_round", 0) + 1
-        b1_session = task.get("session_id")
-        prior_sessions = {r.get("session_id") for r in task.get("review_history", []) if r.get("session_id")}
         record: dict[str, Any] = {
             "round": task["review_round"], "session_id": review.get("session_id"),
             "actual_provider": review.get("actual_provider"), "actual_model": review.get("actual_model"),
@@ -226,6 +289,13 @@ class P3Scheduler(Scheduler):
             "at": _now(),
         }
         task["review_history"].append(record)
+        if review.get("session_invalid"):
+            record["verdict"] = "SESSION_INVALID"
+            record["error"] = review.get("error") or "审查会话身份无效或复用了已有会话"
+            self._save(task)
+            self._pause(task, "review_session_not_independent",
+                        "B2 必须是全新独立会话（不能缺失会话号，也不能复用 B1 或此前审查会话）；未发送任务")
+            return
         if not worktree_unchanged:
             record["verdict"] = "MUTATED_WORKTREE"
             self._save(task)
@@ -256,7 +326,7 @@ class P3Scheduler(Scheduler):
         record["issues"] = issues
         if verdict is None:
             self._save(task)
-            self._pause(task, "review_unparseable_verdict", "审查回复缺少可识别的 REVIEW_VERDICT 行")
+            self._pause(task, "review_unparseable_verdict", "审查回复未按严格格式给出唯一 REVIEW_VERDICT")
             return
         if verdict == "CANNOT_VERIFY":
             self._save(task)
@@ -267,10 +337,17 @@ class P3Scheduler(Scheduler):
                 self._save(task)
                 self._pause(task, "verification_failed", "快验未通过/未运行，审查 PASS 不得放行")
                 return
+            approved = task.get("scope_approved_files") or []
+            out_of_scope = [p for p in changes["files"] if not h.scope_allows(task.get("allowed_scope"), p, approved)]
+            if out_of_scope:
+                task["out_of_scope"] = out_of_scope
+                self._save(task)
+                self._pause(task, "scope_expansion_required",
+                            f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+                return
             self._save(task)
             self._finalize(task, "PASS")
             return
-        # NEEDS_CHANGES
         issue_signature = hashlib.sha256(issues.strip().encode("utf-8")).hexdigest()[:16]
         current_fp = h.changes_fingerprint(changes)
         previous_sig = task.get("previous_issue_signature")
@@ -301,15 +378,16 @@ class P3Scheduler(Scheduler):
             f"原始需求: {task.get('user_request')}\n"
             f"验收标准: {json.dumps(task.get('acceptance') or [], ensure_ascii=False)}\n"
             f"允许范围: {task.get('allowed_scope')}\n"
+            f"已批准范围外文件: {json.dumps(task.get('scope_approved_files') or [], ensure_ascii=False)}\n"
             f"独立审查问题:\n{issues[:2500]}\n"
             f"当前改动: {h.changes_summary(changes)}\n"
             f"上次验证: command={verification.get('command')} exit={verification.get('exit_code')}\n"
             "请在原会话中核实这些问题，直接修复并重新自测；本轮按审查问题可修改验收所需的相关文件，"
-            "但不得越出项目目录、不得执行 git add/commit/push；完成后报告修复内容、验证结果与未验证风险。"
+            "但不得越出允许范围、不得执行 git add/commit/push；完成后报告修复内容、验证结果与未验证风险。"
         )
         self._start_pi(task, provider, model, rework_prompt, resume=True)
 
-    def _pause(self, task: dict[str, Any], reason: str, detail: str) -> None:
+    def _pause(self, task: dict[str, Any], reason: str, detail: str, extra: dict[str, Any] | None = None) -> None:
         task["status"] = "blocked_needs_decision"
         task["p3_stage"] = "paused"
         task["current_step"] = "blocked_needs_decision"
@@ -321,15 +399,25 @@ class P3Scheduler(Scheduler):
             options.append({"id": "retry_review", "label": "重新独立审查", "description": "重新开启全新只读 B2 会话复审。"})
         if reason == "review_no_progress":
             options.append({"id": "continue_rework", "label": "继续让 B1 返工", "description": "允许再一轮返工与复审。"})
+        if reason == "scope_expansion_required":
+            options.append({"id": "allow_scope_expansion", "label": "允许扩大允许范围",
+                            "description": "批准本次越界文件并继续验证与审查。"})
         options.append({"id": "stop_task", "label": "停止并交 A 处理", "description": "暂停自动流程，由 A 判断下一步。"})
-        task["decision"] = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
+        decision = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
+        if extra:
+            decision.update(extra)
+        task["decision"] = decision
         self._save(task)
 
     def _handle_decision(self, task: dict[str, Any], answer: str) -> dict[str, Any]:
         decision = task.get("decision") or {}
         options = [opt for opt in decision.get("options", []) if isinstance(opt, dict)]
         ids = {opt.get("id") for opt in options}
-        if task.get("p3_enabled") and decision.get("reason") in PAUSE_REASONS and answer in ids:
+        if task.get("p3_enabled") and decision.get("reason") in PAUSE_REASONS:
+            if answer not in ids:
+                task["decision"] = {**decision, "reply_error": "无效的选择（仅允许已提供的选项）"}
+                self._save(task)
+                return self._snapshot(task)
             if answer == "stop_task":
                 task["status"] = "cancelled"
                 task["current_step"] = "cancelled"
@@ -347,6 +435,18 @@ class P3Scheduler(Scheduler):
                 self._save(task)
                 self._after_b1(task)
                 return self._snapshot(task)
+            if answer == "allow_scope_expansion":
+                extra = list(task.get("scope_approved_files") or [])
+                for p in decision.get("out_of_scope") or task.get("out_of_scope") or []:
+                    if isinstance(p, str) and p not in extra:
+                        extra.append(p)
+                task["scope_approved_files"] = extra
+                task["out_of_scope"] = None
+                task["decision"] = None
+                task["p3_stage"] = "b1"
+                self._save(task)
+                self._after_b1(task)
+                return self._snapshot(task)
             if answer == "continue_rework":
                 issues = str(task.get("current_review_issues") or decision.get("detail") or "")
                 task["decision"] = None
@@ -359,14 +459,26 @@ class P3Scheduler(Scheduler):
                 self._start_rework(task, provider, model, issues, task.get("changes") or {},
                                    task.get("verification") or {})
                 return self._snapshot(task)
+            return self._snapshot(task)
         return super()._handle_decision(task, answer)
 
     def _finalize(self, task: dict[str, Any], verdict: str) -> None:
         changes = task.get("changes") or {}
         verification = task.get("verification") or {}
+        if verdict == "NO_CODE_CHANGES" and (task.get("rework_rounds", 0) > 0 or task.get("had_code_changes")):
+            self._pause(task, "rework_no_changes", "返工后无代码改动，不得标记完成")
+            return
         if changes.get("files") and not h.verification_passed(verification):
             self._pause(task, "verification_failed", "快验未通过/未运行，禁止标记完成")
             return
+        if changes.get("files"):
+            approved = task.get("scope_approved_files") or []
+            out_of_scope = [p for p in changes["files"] if not h.scope_allows(task.get("allowed_scope"), p, approved)]
+            if out_of_scope:
+                task["out_of_scope"] = out_of_scope
+                self._pause(task, "scope_expansion_required",
+                            f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+                return
         brief = {
             "task_id": task["id"],
             "status": "completed",

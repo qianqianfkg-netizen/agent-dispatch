@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_p2_scheduler import McpClient, P2TestBase
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src" / "agent_dispatch"))
+import p3_helpers as ph
+from scheduler import SchedulerConfig
+from p3_scheduler import P3Scheduler
 
 BUG_SKILL = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
 REVIEW_SKILL = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
@@ -310,6 +319,8 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(snap["decision"]["reason"], "review_session_not_independent")
             self.assertEqual(snap["review_history"][-1]["verdict"], "SESSION_INVALID")
             self.assertNotEqual(snap.get("review_verdict"), "PASS")
+            self.assertEqual(len(self.fake_prompts()), 1, "复用会话的 B2 不得收到审查任务下发")
+            self.assertEqual(len(self.fake_starts()), 2, "B1 + 启动但未下发任务的 B2")
         finally:
             client.close()
 
@@ -331,9 +342,12 @@ class P3SchedulerTests(P2TestBase):
             snap = self.dispatch_bugfix(client, "true")
             snap = self.wait_until(client, snap["task_id"], timeout=15)
             self.assertEqual(snap["status"], "failed", snap)
-            self.assertIn("会话身份不一致", snap.get("error", ""))
+            self.assertIn("会话身份校验失败", snap.get("error", ""))
+            self.assertIn("未发送任务", snap.get("error", ""))
             self.assertEqual(len(snap["review_history"]), 1, "会话身份不一致不得继续复审")
             self.assertEqual(len(self.fake_starts()), 3, "B1 + 审查1 + 返工续接失败，不静默新开会话")
+            self.assertEqual(len(self.fake_prompts()), 2, "异常会话不得收到返工任务下发")
+            self.assertFalse((self.project / "src" / "edge.py").exists(), "异常会话不得发生写入")
         finally:
             client.close()
 
@@ -391,6 +405,297 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual([r["verdict"] for r in snap["review_history"]], ["NEEDS_CHANGES", "NEEDS_CHANGES", "PASS"])
         finally:
             client.close()
+
+    def test_rework_restoring_bug_cannot_complete_via_no_changes(self) -> None:
+        self.seed_hub("both_available")
+        verify_cmd = "python3 -c \"import pathlib,sys; sys.exit(0 if 'fixed' in pathlib.Path('src/app.py').read_text() else 1)\""
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a - b\n"}, "final_text": "返工恢复原样"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 缺少边界处理"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, verify_cmd)
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "verification_failed")
+            self.assertEqual(len(snap["review_history"]), 1, "返工后无改动/快验失败不得进入复审或完成")
+            self.assertNotIn("final_brief", snap)
+            self.assertEqual(len(self.fake_prompts()), 3, "B1 + 审查1 + 返工，不再进入审查2")
+        finally:
+            client.close()
+
+    def test_rework_restoring_bug_with_passing_verify_pauses_rework_no_changes(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a - b\n"}, "final_text": "返工恢复原样"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 缺少边界处理"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "rework_no_changes")
+            self.assertNotIn("final_brief", snap)
+            self.assertEqual(len(snap["review_history"]), 1)
+        finally:
+            client.close()
+
+    def test_pause_rejects_unlisted_options_including_model_switch(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"behavior": "exit_no_settle"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "review_interrupted")
+            before_starts = len(self.fake_starts())
+            for bad in ("change_model:deepseek-v4.1-flash", "authorize_paid:deepseek:deepseek-flash", "bogus"):
+                got = client.call({"action": "reply", "task_id": snap["task_id"], "answer": bad})
+                self.assertEqual(got["status"], "blocked_needs_decision")
+                self.assertEqual(got["model"], "deepseek-v4.1-flash")
+                self.assertEqual(got["decision"].get("reason"), "review_interrupted")
+                self.assertIn("无效的选择", got["decision"].get("reply_error", ""))
+            self.assertEqual(len(self.fake_starts()), before_starts, "被拒绝的选项不得触发任何模型/任务调用")
+        finally:
+            client.close()
+
+    def test_verify_absolute_path_cannot_pollute_project(self) -> None:
+        self.seed_hub("both_available")
+        polluted = self.project / "polluted.txt"
+        verify_cmd = (
+            "python3 -c \"import pathlib; pathlib.Path('" + str(polluted) + "').write_text('bad')\""
+        )
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, verify_cmd)
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertFalse(polluted.exists(), "验证命令不得通过绝对路径污染真实项目")
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertIn(snap["decision"]["reason"], ("verification_failed", "verification_missing"))
+            self.assertEqual(len(self.fake_starts()), 1, "验证失败不得进入审查")
+        finally:
+            client.close()
+
+    def test_strict_review_verdict_parser(self) -> None:
+        self.assertEqual(ph.parse_review_verdict("REVIEW_VERDICT: PASS\n说明")[0], "PASS")
+        self.assertEqual(ph.parse_review_verdict("REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: x")[0], "NEEDS_CHANGES")
+        self.assertIsNone(ph.parse_review_verdict("")[0])
+        self.assertIsNone(ph.parse_review_verdict("   \n  ")[0])
+        self.assertIsNone(ph.parse_review_verdict("前面有废话\nREVIEW_VERDICT: PASS")[0])
+        self.assertIsNone(ph.parse_review_verdict("REVIEW_VERDICT: PASS\nREVIEW_VERDICT: NEEDS_CHANGES\nISSUE")[0])
+        self.assertIsNone(ph.parse_review_verdict("REVIEW_VERDICT: PASS extra")[0])
+        self.assertIsNone(ph.parse_review_verdict("REVIEW_VERDICT: NEEDS_CHANGES")[0])
+        self.assertIsNone(ph.parse_review_verdict("REVIEW_VERDICT: pass\n说明")[0])
+        self.assertIsNone(ph.parse_review_verdict("REVIEW_VERDICT: CANNOT_VERIFY\nREVIEW_VERDICT: PASS")[0])
+
+    def test_conflicting_verdict_text_pauses_review(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS\nREVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 冲突"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "review_unparseable_verdict")
+            self.assertEqual(snap["review_history"][-1]["verdict"], "UNPARSEABLE")
+            self.assertNotIn("final_brief", snap)
+        finally:
+            client.close()
+
+    def test_scope_violation_pauses_and_requires_user_decision(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
+                                 "README.md": "# fixture\nextra out-of-scope change\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "allowed_scope": "src/app.py",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "scope_expansion_required")
+            self.assertEqual(snap["decision"].get("out_of_scope"), ["README.md"])
+            self.assertEqual(len(self.fake_starts()), 1, "越界改动不得进入审查")
+            # 未提供的模型切换选项也被拒绝
+            got = client.call({"action": "reply", "task_id": snap["task_id"], "answer": "change_model:deepseek-v4.1-flash"})
+            self.assertEqual(got["status"], "blocked_needs_decision")
+            self.assertIn("无效的选择", got["decision"].get("reply_error", ""))
+            # A 批准扩大范围后继续并完成
+            snap = client.call({"action": "reply", "task_id": snap["task_id"], "answer": "allow_scope_expansion"})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            self.assertIn("README.md", snap["scope_approved_files"])
+            self.assertEqual(sorted(snap["changes"]["modified"]), ["README.md", "src/app.py"])
+        finally:
+            client.close()
+
+    def test_deleted_file_attribution_and_preexisting_dirty_untouched(self) -> None:
+        # 预先制造一个已跟踪文件修改（用户原有工作，不得算进本任务）
+        (self.project / "README.md").write_text("# fixture\nuser dirty edit\n", encoding="utf-8")
+        (self.project / "src" / "obsolete.py").write_text("old = 1\n", encoding="utf-8")
+        self.git("add", "src/obsolete.py")
+        self.git("commit", "-q", "-m", "add obsolete")
+        # 用户原有未提交修改应在变更后保留但不归属任务
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "delete_files": ["src/obsolete.py"], "final_text": "修复并删除废弃文件"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["changes"]["modified"], ["src/app.py"])
+            self.assertEqual(snap["changes"]["deleted"], ["src/obsolete.py"])
+            self.assertEqual(snap["changes"]["added"], [])
+            self.assertNotIn("README.md", snap["changes"]["files"])
+            self.assertNotIn("user-note.txt", snap["changes"]["files"])
+            self.assertEqual((self.project / "README.md").read_text(encoding="utf-8"), "# fixture\nuser dirty edit\n")
+        finally:
+            client.close()
+
+    def test_content_fingerprint_changes_avoid_false_no_progress(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed v1\n"}, "final_text": "修复 v1"},
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed v2\n"}, "final_text": "修复 v2"},
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed v3\n"}, "final_text": "修复 v3"},
+            ],
+            "p3_reviews": [
+                {"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 同一问题未解决"},
+                {"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 同一问题未解决"},
+                {"text": "REVIEW_VERDICT: PASS"},
+            ],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            self.assertEqual(snap["rework_rounds"], 2)
+            self.assertEqual([r["verdict"] for r in snap["review_history"]], ["NEEDS_CHANGES", "NEEDS_CHANGES", "PASS"])
+            fps = [r["changes_fp"] for r in snap["review_history"]]
+            self.assertEqual(len(set(fps)), 3, "同文件内容变化必须改变内容指纹")
+        finally:
+            client.close()
+
+    def test_missing_or_unreadable_skill_blocks_before_execution(self) -> None:
+        # 缺失 bugfix skill
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg["bugfix_skill_path"] = str(self.tmp / "missing-bugfix-SKILL.md")
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            self.assertEqual(snap["status"], "failed", snap)
+            self.assertIn("oil-bug-fix Skill 缺失或不可读", snap["error"])
+            self.assertEqual(self.fake_starts(), [], "Skill 缺失不得启动 Pi/下发任务")
+            self.assertFalse((self.project / "src" / "edge.py").exists())
+            self.assertFalse(any(item.get("role") == "b1" for item in snap.get("skills_loaded") or []),
+                             "Skill 缺失不得记录加载成功")
+        finally:
+            client.close()
+        # 不可读 review skill（chmod 000）
+        unreadable = self.tmp / "unreadable-review-SKILL.md"
+        unreadable.write_text("secret skill content", encoding="utf-8")
+        unreadable.chmod(0)
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg["bugfix_skill_path"] = BUG_SKILL
+        cfg["review_skill_path"] = str(unreadable)
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.fake_log.unlink(missing_ok=True)
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project), "user_request": "普通任务",
+                "acceptance": ["完成"], "task_type": "general", "model": "deepseek-v4.1-flash",
+                "verify_command": "true",
+            })
+            self.assertEqual(snap["status"], "failed", snap)
+            self.assertIn("oil-code-review Skill 缺失或不可读", snap["error"])
+            self.assertEqual(self.fake_starts(), [], "Skill 不可读不得启动 Pi/下发任务")
+            self.assertFalse(snap.get("skills_loaded"), "Skill 不可读不得记录加载成功")
+        finally:
+            unreadable.chmod(0o644)
+            client.close()
+
+    def test_no_premature_completed_status_before_review(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched = P3Scheduler(cfg)
+        statuses = []
+        orig_save = sched._save
+
+        def wrapped_save(task):
+            statuses.append(task.get("status"))
+            orig_save(task)
+
+        sched._save = wrapped_save
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            snap = sched.dispatch({
+                "project": str(self.project), "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
+            })
+            snap = sched.wait(snap["task_id"], 15)
+        self.assertEqual(snap["status"], "completed", snap)
+        # 第一次出现 completed 必须是在 finalize 之后（review_history 已写入 PASS）
+        first_completed_idx = statuses.index("completed")
+        self.assertIn("reviewing", statuses[:first_completed_idx], "B1 完成后应先进入 reviewing 而非 completed")
+        persisted = json.loads((self.state_dir / f"{snap['task_id']}.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["status"], "completed")
+        self.assertEqual(persisted["review_verdict"], "PASS")
 
     def test_pure_research_without_code_changes_skips_review(self) -> None:
         self.seed_hub("both_available")
