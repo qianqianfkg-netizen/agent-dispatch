@@ -701,6 +701,66 @@ class P5Tests(P5TestBase):
         finally:
             client.close()
 
+    def test_daemon_idle_check_counts_in_flight_and_drive_workers(self) -> None:
+        import daemon as daemon_mod
+
+        server = daemon_mod.DaemonServer(self.tmp / "idle-state", str(self.config_path))
+        try:
+            server.idle_timeout = 0.2
+            server.last_activity = time.time() - 1.0
+            with server.scheduler._registry_lock:
+                server.scheduler._in_flight["queued-task"] = 1
+            self.assertTrue(server._has_live_rpc())
+            self.assertFalse(server._is_idle(), "存在 _in_flight 时不得判定空闲")
+            self.assertFalse(server._shutdown_if_idle(), "存在 _in_flight 时不得触发空闲退出")
+            self.assertFalse(server.stop_event.is_set())
+            with server.scheduler._registry_lock:
+                server.scheduler._in_flight.clear()
+                server.scheduler._drive_workers.add("review-task")
+            self.assertTrue(server._has_live_rpc())
+            self.assertFalse(server._is_idle(), "存在 _drive_workers 时不得判定空闲")
+            self.assertFalse(server._shutdown_if_idle(), "存在 _drive_workers 时不得触发空闲退出")
+            self.assertFalse(server.stop_event.is_set())
+            with server.scheduler._registry_lock:
+                server.scheduler._drive_workers.clear()
+            self.assertTrue(server._is_idle(), "无 RPC/in_flight/drive_workers 时应可空闲退出")
+            self.assertTrue(server._shutdown_if_idle())
+            self.assertTrue(server.stop_event.is_set())
+        finally:
+            server.scheduler._watch_stop.set()
+
+    def test_queued_seq_sort_keeps_nanosecond_precision(self) -> None:
+        import p3_scheduler as p3_mod
+        from scheduler import SchedulerConfig
+
+        state = self.tmp / "queued-seq-state"
+        state.mkdir()
+        sched = p3_mod.P3Scheduler(SchedulerConfig.load(state, str(self.config_path)))
+        sched._watch_stop.set()
+        sched._prepare_task = lambda task, args: None
+        root = str(self.project.resolve())
+        base = 1_700_000_000_000_000_000
+        seq_early = base + 1
+        seq_late = base + 2
+        self.assertEqual(float(seq_early), float(seq_late),
+                         "测试前提：两个纳秒序列号在 float64 下不可区分")
+        for tid, seq in (("task-late", seq_late), ("task-early", seq_early)):
+            (state / f"{tid}.json").write_text(json.dumps({
+                "id": tid, "project": str(self.project),
+                "status": "blocked_needs_decision",
+                "decision": {"reason": "repo_locked"},
+                "queued_at": 1700000000.123456,
+                "queued_seq": seq,
+                "queued_lock_root": root,
+                "queued_args": {"project": str(self.project)},
+                "created_at": 1700000000.0,
+            }, ensure_ascii=False), encoding="utf-8")
+        claimed = sched._claim_next_queued(root)
+        self.assertIsNotNone(claimed)
+        task, _ = claimed
+        self.assertEqual(task["id"], "task-early", "queued_seq 必须按整数纳秒排序，不丢精度")
+        sched._release_write_lock(task)
+
     def test_host_a_exit_does_not_stop_shared_daemon_for_host_b(self) -> None:
         self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "30"
         self.seed_hub("both_available")

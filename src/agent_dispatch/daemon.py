@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -118,7 +119,13 @@ class DaemonServer:
         self.server: socket.socket | None = None
 
     def _has_live_rpc(self) -> bool:
-        return bool(self.scheduler._rpcs)
+        try:
+            with self.scheduler._registry_lock:
+                return bool(self.scheduler._rpcs
+                            or self.scheduler._in_flight
+                            or self.scheduler._drive_workers)
+        except Exception:
+            return bool(self.scheduler._rpcs)
 
     def _prune_hosts_locked(self) -> int:
         for host_id, info in list(self.hosts.items()):
@@ -294,7 +301,12 @@ class DaemonServer:
                 pid = task.get("executor_pid")
                 if pid and self.scheduler._pid_alive(pid):
                     self.scheduler._stop_external_executor(task)
-                    self.scheduler._release_write_lock(task)
+                    if self.scheduler._release_write_lock(task):
+                        if task.get("status") not in ("completed", "failed", "cancelled"):
+                            task["status"] = "failed"
+                            task["current_step"] = "failed"
+                            task["error"] = "共享调度器退出，执行器已受控停止"
+                            self.scheduler._save(task)
         except Exception:
             pass
 

@@ -110,7 +110,7 @@ class P3Scheduler(Scheduler):
                 self._queue_processing.discard(root)
 
     def _claim_next_queued(self, root: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        candidates: list[tuple[float, float, float, str]] = []
+        candidates: list[tuple[float, int, float, str]] = []
         try:
             paths = list(self.cfg.state_dir.glob("*.json"))
         except Exception:
@@ -131,7 +131,7 @@ class P3Scheduler(Scheduler):
                     and data.get("queued_lock_root") == root
                     and isinstance(data.get("id"), str)):
                 candidates.append((float(data.get("queued_at") or 0.0),
-                                   float(data.get("queued_seq") or 0.0),
+                                   int(data.get("queued_seq") or 0),
                                    float(data.get("created_at") or 0.0), data["id"]))
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         for _, _, _, tid in candidates:

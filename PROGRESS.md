@@ -1,11 +1,11 @@
 # PROGRESS.md — Agent Dispatch 当前状态快照
 
 > 动态台账，非追加日志。长期规则见 [AGENTS.md](AGENTS.md)，全局规范见 [../../RULES.md](../../RULES.md)。
-> 状态头：`更新: 2026-12-20` | `代码基线: f623f50` | `工作树: clean` | `活跃任务: P5 及批次 3 整改完成，调度器/本地 MCP 验证通过；桌面两链路待验收`
+> 状态头：`更新: 2026-12-20` | `代码基线: 7250931` | `工作树: clean` | `活跃任务: P5 及批次 3 整改完成，调度器/本地 MCP 验证通过；桌面两链路待验收`
 
 ## 一、当前基线
 - P0–P4 已通过并提交（P4 44/44，见 `docs/P4_VERIFICATION.md`；P3 真实 Pi 见 `docs/p3/live-task.json`）。
-- P5 已实现并完成批次 3 整改：执行器**仅支持 Pi**；共享 daemon（MCP 薄代理，重启可查/接管）；同仓库写锁占用保存真排队态（`queued_at`/`queued_lock_root`/`queued_args`，获锁前不拷贝隔离副本），持锁任务完成/失败/取消释放锁后 FIFO 自动出队并基于最新仓库建基线；后台 watcher 离线也推进结算与出队；单控制方 `controller`+`controller_history`，`takeover`（及 `reply`/`cancel` 的 `takeover:true`）不重启 Pi、不重发 prompt，非控制方与并发迟到 `reply` 明确拒绝；统计三角色 Token/费用/耗时（未知=null/unknown）。P5 17/17，见 `docs/P5_VERIFICATION.md`。**待验收：ChatGPT/AGY 桌面端 → Pi 两链路、真实跨宿主接管**。
+- P5 已实现并完成批次 3 整改：执行器**仅支持 Pi**；共享 daemon（MCP 薄代理，重启可查/接管）；同仓库写锁占用保存真排队态（`queued_at`/`queued_lock_root`/`queued_args`，获锁前不拷贝隔离副本），持锁任务完成/失败/取消释放锁后 FIFO 自动出队并基于最新仓库建基线；后台 watcher 离线也推进结算与出队；单控制方 `controller`+`controller_history`，`takeover`（及 `reply`/`cancel` 的 `takeover:true`）不重启 Pi、不重发 prompt，非控制方与并发迟到 `reply` 明确拒绝；统计三角色 Token/费用/耗时（未知=null/unknown）。P5 19/19，见 `docs/P5_VERIFICATION.md`。**待验收：ChatGPT/AGY 桌面端 → Pi 两链路、真实跨宿主接管**。
 - Pi 正式 Hub 加载源已指向自维护仓（旧副本 `.bak-20261220-155800`，回退见 `docs/HUB_SWITCH.md`）；真实账号池未试改。
 - Codex 两项权限放宽收回清单：`docs/P0_MCP_VERIFICATION.md` 第七节（等正式调度器上线后执行）。
 
@@ -23,7 +23,7 @@
 ## 四、近期里程碑
 | 日期 | 提交 | 内容 |
 |---|---|---|
-| 2026-12-20 | 工作区 | P5 批次 3 整改：真排队自动出队、单控制方 takeover 与并发 reply 拒绝；P5 17/17（合计 106/106）。 |
+| 2026-12-20 | 工作区 | P5 批次 3 整改 + 复审 4 条小改进（空闲判定/纳秒排序/Any/退出落盘）；P5 19/19（合计 108/108）。 |
 | 2026-12-20 | f623f50 | P5 复核补丁：共享 daemon 重连、启停竞态、Socket 安全与任务级锁。 |
 | 2026-12-20 | c9acf3a | P5 首次实现：共享 daemon、跨宿主接管、排队与统计；P5 9/9（合计 97/97）；桌面两链路待验收。 |
 | 2026-12-20 | 87fa3b2 | P4 复核补丁（重试不回放写回、失败采样）；44/44。 |
@@ -35,4 +35,4 @@
 | P2 调度器 | 2026-12-20 | `/tmp` 沙盒 | `python3.12 tests/test_p2_scheduler.py` | 4/4 通过 |
 | P3 回归 | 2026-12-20 | 隔离 git/fake Pi | `test_p3_evidence.py` 8/8；`test_p3_scheduler.py` 33/33 | 全通过 |
 | P4 调度器 | 2026-12-20 | 隔离 git/fake Pi | `python3.12 tests/test_p4_scheduler.py` | 44/44 通过 |
-| P5 调度器 | 2026-12-20 | 隔离 git/fake Pi | `python3.12 tests/test_p5_scheduler.py` | 17/17 通过（合计 106/106） |
+| P5 调度器 | 2026-12-20 | 隔离 git/fake Pi | `python3.12 tests/test_p5_scheduler.py` | 19/19 通过（合计 108/108） |
