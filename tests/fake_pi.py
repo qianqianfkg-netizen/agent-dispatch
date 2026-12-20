@@ -209,7 +209,7 @@ for line in sys.stdin:
             out({"type": "agent_settled", "aborted": False})
             continue
         if behavior == "delayed_repeat_fail":
-            for i in range(2):
+            for i in range(int(provider_cfg.get("count", 2))):
                 if i:
                     time.sleep(float(provider_cfg.get("delay", 0.2)))
                 out({"type": "tool_execution_start", "toolCallId": f"dr{i}", "toolName": "bash",
@@ -263,6 +263,8 @@ for line in sys.stdin:
                     path.write_text("def add(a, b):\n    return a + b  # staged fix\n", encoding="utf-8")
                 out({"type": "tool_execution_start", "toolCallId": f"fc{i}", "toolName": "bash",
                      "args": {"command": "pytest -q"}})
+                if i == 1 and provider_cfg.get("wait_for_finish"):
+                    sys.stdin.readline()
                 out({"type": "tool_execution_end", "toolCallId": f"fc{i}", "toolName": "bash",
                      "result": {"content": [{"type": "text", "text": "AssertionError: same failure"}]},
                      "isError": True})

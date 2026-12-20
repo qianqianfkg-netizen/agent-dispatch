@@ -54,15 +54,18 @@ class P3Scheduler(Scheduler):
         if task.get("status") != "blocked_needs_decision":
             return
         decision = task.get("decision") or {}
-        if decision.get("reason") != "scope_expansion_required":
-            return
-        staging = self._staging.get(task["id"])
-        if staging is None:
-            error = self._ensure_workspace(task, allow_create=False)
-        else:
-            error = self._verify_isolation_integrity(task, staging)
+        options = {opt.get("id") for opt in decision.get("options", []) if isinstance(opt, dict)}
+        if (decision.get("reason") == "scope_expansion_required"
+                or options.intersection({"retry_verification", "retry_review", "continue_rework"})):
+            self._resume_workspace(task)
+
+    def _resume_workspace(self, task: dict[str, Any]) -> bool:
+        # 即使进程未重启也重读持久化证据，避免内存副本掩盖元数据丢失。
+        staging, error = self._recover_staging(task, require_manifest=True)
         if error is not None:
             self._pause(task, "isolation_recovery_failed", error)
+            return False
+        return staging is not None
 
     # ------------------------------------------------------------------ hooks
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
@@ -173,12 +176,11 @@ class P3Scheduler(Scheduler):
         if error:
             return error
         pending = staging.get("pending_manifest")
-        if pending is not None:
-            if not isinstance(pending, dict):
-                return "待审批文件指纹损坏，无法恢复"
-            current = self._workspace_manifest(Path(staging["workdir"]))
-            if current != pending:
-                return "隔离工作副本与待审批指纹不一致（文件缺失或被修改），禁止写回"
+        if not isinstance(pending, dict):
+            return "缺少执行结束时的工作副本指纹，禁止写回"
+        workdir = Path(staging["workdir"])
+        if not workdir.is_dir() or self._workspace_manifest(workdir) != pending:
+            return "隔离工作副本与执行结束时的指纹不一致，禁止写回"
         return None
 
     def _persist_baseline_cache(self, task: dict[str, Any]) -> None:
@@ -220,7 +222,29 @@ class P3Scheduler(Scheduler):
             pass
         os.replace(tmp, path)
 
-    def _recover_staging(self, task: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    @staticmethod
+    def _valid_writeback_record(touched: Any, applied: Any) -> bool:
+        if not isinstance(touched, list) or not isinstance(applied, dict):
+            return False
+        if not all(isinstance(p, str) and evidence.safe_rel(p) for p in touched):
+            return False
+        if len(touched) != len(applied) or set(touched) != applied.keys():
+            return False
+        for entry in applied.values():
+            if (not isinstance(entry, dict) or not isinstance(entry.get("exists"), bool)
+                    or not isinstance(entry.get("symlink"), bool) or "hash" not in entry):
+                return False
+            digest = entry["hash"]
+            if entry["exists"]:
+                if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                    return False
+            elif digest is not None or entry["symlink"]:
+                return False
+        return True
+
+    def _recover_staging(
+        self, task: dict[str, Any], *, require_manifest: bool = False,
+    ) -> tuple[dict[str, Any] | None, str | None]:
         workroot = self.cfg.state_dir / "work" / task["id"]
         workdir = workroot / "workspace"
         meta_path = workroot / "staging.json"
@@ -265,20 +289,18 @@ class P3Scheduler(Scheduler):
         if cache_error:
             return None, f"{cache_error}，无法恢复"
         pending = meta.get("pending_manifest")
-        if pending is not None:
+        if require_manifest or pending is not None:
             if not isinstance(pending, dict):
-                return None, "待审批文件指纹损坏，无法恢复"
-            if self._workspace_manifest(workdir) != pending:
-                return None, "隔离工作副本与待审批指纹不一致（文件缺失或被修改），无法恢复"
-        pending_manifest = pending if isinstance(pending, dict) else None
-        applied = meta.get("applied")
-        if not isinstance(applied, dict):
-            applied = {}
+                return None, "工作副本指纹缺失或损坏，无法恢复"
+            if not workdir.is_dir() or self._workspace_manifest(workdir) != pending:
+                return None, "隔离工作副本与执行结束时的指纹不一致，无法恢复"
+        touched, applied = meta.get("touched"), meta.get("applied")
+        if not self._valid_writeback_record(touched, applied):
+            return None, "已写回文件清单或内容指纹缺失、损坏，无法恢复"
         staging = {
             "workdir": str(workdir), "baseline": baseline,
-            "touched": {p for p in (meta.get("touched") or []) if isinstance(p, str)},
-            "applied": {k: v for k, v in applied.items() if isinstance(k, str) and isinstance(v, dict)},
-            "pending_manifest": pending_manifest,
+            "touched": set(touched), "applied": applied,
+            "pending_manifest": pending,
             "baseline_cache_digest": expected_digest,
         }
         self._baselines[task["id"]] = cache
@@ -439,6 +461,13 @@ class P3Scheduler(Scheduler):
             return False
         task["result"] = rt["final_text"]
         task["b1_result"] = rt["final_text"]
+        # 只有执行器真正完成一轮后才能更新指纹。审批、快验、审查都沿用这一份。
+        staging = self._staging.get(task["id"])
+        if staging is None or not Path(staging["workdir"]).is_dir():
+            self._pause(task, "isolation_recovery_failed", "执行结束时隔离工作副本缺失")
+            return True
+        staging["pending_manifest"] = self._workspace_manifest(staging["workdir"])
+        self._persist_staging(task, staging)
         self._after_b1(task)
         return True
 
@@ -503,12 +532,6 @@ class P3Scheduler(Scheduler):
     def _after_b1(self, task: dict[str, Any]) -> None:
         project = Path(task["project"])
         baseline = task.get("baseline") or h.git_snapshot(project)
-        task["b1_result"] = task.get("result") or task.get("b1_result")
-        if task["id"] not in self._staging:
-            recovery_error = self._ensure_workspace(task, allow_create=False)
-            if recovery_error is not None:
-                self._pause(task, "isolation_recovery_failed", recovery_error)
-                return
         staging = self._staging.get(task["id"])
         if staging is None:
             self._pause(task, "isolation_recovery_failed", "隔离工作副本不可用，无法继续")
@@ -597,7 +620,6 @@ class P3Scheduler(Scheduler):
                                     "hash": (entry or {}).get("hash"),
                                 }
                             staging["touched"] = touched
-                            staging["pending_manifest"] = None
                             self._persist_staging(task, staging)
                     finally:
                         self._release_write_lock(task)
@@ -627,8 +649,23 @@ class P3Scheduler(Scheduler):
 
         current = h.git_snapshot(project)
         changes = h.git_delta(baseline, current, project)
-        task["changes"] = changes
         record_rework(changes)
+        self._verify_project(task, project, changes)
+
+    def _retry_checks(self, task: dict[str, Any]) -> None:
+        """重试只检查项目现状，不再把隔离副本同步到项目。"""
+        staging = self._staging[task["id"]]
+        conflicts = self._writeback_conflicts(task, staging, staging["touched"])
+        if conflicts:
+            self._pause(task, "writeback_conflict", "已写回文件发生变化，无法沿用此前的验证范围",
+                        extra={"conflicts": conflicts})
+            return
+        project = Path(task["project"])
+        changes = h.git_delta(task["baseline"], h.git_snapshot(project), project)
+        self._verify_project(task, project, changes)
+
+    def _verify_project(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
+        task["changes"] = changes
         task["p3_stage"] = "reviewing"
         task["status"] = "reviewing"
         task["current_step"] = "reviewing"
@@ -684,7 +721,8 @@ class P3Scheduler(Scheduler):
         if out_of_scope:
             task["out_of_scope"] = out_of_scope
             self._pause(task, "scope_expansion_required",
-                        f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+                        f"改动超出允许范围: {', '.join(out_of_scope)}",
+                        extra={"out_of_scope": out_of_scope, "verify_only": True})
             return
         task["out_of_scope"] = None
         if any(evidence.sensitive_path(path) for path in changes["files"]):
@@ -926,7 +964,8 @@ class P3Scheduler(Scheduler):
                 task["out_of_scope"] = out_of_scope
                 self._save(task)
                 self._pause(task, "scope_expansion_required",
-                            f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+                            f"改动超出允许范围: {', '.join(out_of_scope)}",
+                            extra={"out_of_scope": out_of_scope, "verify_only": True})
                 return
             self._save(task)
             self._finalize(task, "PASS")
@@ -954,6 +993,10 @@ class P3Scheduler(Scheduler):
         if not task.get("session_id"):
             self._pause(task, "session_missing", "缺少 B1 原会话号，无法续接返工")
             return
+        if not self._resume_workspace(task):
+            return
+        self._staging[task["id"]]["pending_manifest"] = None
+        self._persist_staging(task)
         task["rework_rounds"] = task.get("rework_rounds", 0) + 1
         task["p3_stage"] = "reworking"
         task["status"] = "running"
@@ -983,10 +1026,6 @@ class P3Scheduler(Scheduler):
         task["status"] = "blocked_needs_decision"
         task["p3_stage"] = "paused"
         task["current_step"] = "blocked_needs_decision"
-        staging = self._staging.get(task["id"])
-        if reason == "scope_expansion_required" and staging is not None:
-            staging["pending_manifest"] = self._workspace_manifest(Path(staging["workdir"]))
-            self._persist_staging(task, staging)
         if reason == "isolation_recovery_failed":
             self._resolve_approval(task, "revoked", "隔离副本/基线完整性校验失败")
         options: list[dict[str, Any]] = []
@@ -1039,16 +1078,11 @@ class P3Scheduler(Scheduler):
                 task["decision"] = {**decision, "reply": "stop_task"}
                 self._save(task)
                 return self._snapshot(task)
-            if answer == "retry_verification":
+            if answer in ("retry_verification", "retry_review"):
+                if not self._resume_workspace(task):
+                    return self._snapshot(task)
                 task["decision"] = None
-                task["p3_stage"] = "b1"
-                self._save(task)
-                self._after_b1(task)
-                return self._snapshot(task)
-            if answer == "retry_review":
-                task["decision"] = None
-                self._save(task)
-                self._after_b1(task)
+                self._retry_checks(task)
                 return self._snapshot(task)
             if answer.startswith("allow_scope_expansion:"):
                 approval_id = answer.split(":", 1)[1]
@@ -1056,6 +1090,8 @@ class P3Scheduler(Scheduler):
                 if approval_error is not None:
                     task["decision"] = {**decision, "reply_error": approval_error}
                     self._save(task)
+                    return self._snapshot(task)
+                if not self._resume_workspace(task):
                     return self._snapshot(task)
                 self._resolve_approval(task, "approved")
                 extra = list(task.get("scope_approved_files") or [])
@@ -1067,7 +1103,10 @@ class P3Scheduler(Scheduler):
                 task["decision"] = None
                 task["p3_stage"] = "b1"
                 self._save(task)
-                self._after_b1(task)
+                if decision.get("verify_only"):
+                    self._retry_checks(task)
+                else:
+                    self._after_b1(task)
                 return self._snapshot(task)
             if answer == "continue_rework":
                 issues = str(task.get("current_review_issues") or decision.get("detail") or "")
@@ -1102,7 +1141,8 @@ class P3Scheduler(Scheduler):
             if out_of_scope:
                 task["out_of_scope"] = out_of_scope
                 self._pause(task, "scope_expansion_required",
-                            f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+                            f"改动超出允许范围: {', '.join(out_of_scope)}",
+                            extra={"out_of_scope": out_of_scope, "verify_only": True})
                 return
         brief = {
             "task_id": task["id"],

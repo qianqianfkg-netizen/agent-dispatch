@@ -15,15 +15,16 @@ from pathlib import Path
 from unittest import mock
 
 from test_p2_scheduler import McpClient, P2TestBase
+from p4_recovery_cases import RecoveryCases
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "agent_dispatch"))
-from scheduler import Scheduler, SchedulerConfig
+from scheduler import PiRpc, Scheduler, SchedulerConfig
 from p3_scheduler import P3Scheduler
 import p3_scheduler as p3_mod
 import p3_helpers as p3_helpers
 
 
-class P4SchedulerTests(P2TestBase):
+class P4SchedulerTests(RecoveryCases, P2TestBase):
     def update_config(self, **values) -> None:
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         cfg.update(values)
@@ -701,29 +702,6 @@ class P4SchedulerTests(P2TestBase):
         finally:
             client2.close()
 
-    def _seed_scope_pause_task(self, client: McpClient) -> tuple[dict, Path, str]:
-        (self.project / "src").mkdir(exist_ok=True)
-        (self.project / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-        self.set_scenario({
-            "p3_b1_steps": [
-                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n",
-                                 "README.md": "# out of scope\n"}, "final_text": "修复完成"},
-            ],
-            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
-        })
-        snap = client.call({
-            "action": "dispatch", "project": str(self.project),
-            "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
-            "task_type": "bugfix", "model": "deepseek-v4.1-flash", "verify_command": "true",
-            "allowed_scope": ["src/app.py"],
-        })
-        tid = snap["task_id"]
-        snap = self.wait_until(client, tid, timeout=15)
-        self.assertEqual(snap["decision"]["reason"], "scope_expansion_required", snap)
-        allow_id = next(opt["id"] for opt in snap["decision"]["options"]
-                        if opt["id"].startswith("allow_scope_expansion:"))
-        return snap, self.state_dir / "work" / tid, allow_id
-
     def test_restart_with_missing_staging_pauses_not_fake_complete(self) -> None:
         self.seed_hub("both_available")
         client1 = McpClient(self.env, self.state_dir, self.config_path)
@@ -1118,6 +1096,68 @@ class P4SchedulerTests(P2TestBase):
             self.assertEqual(snap["status"], "cancelled", snap)
         finally:
             client.close()
+
+    def test_fast_failure_stream_pauses_without_polling(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({"providers": {"workbuddy-global": {
+            "behavior": "delayed_repeat_fail", "count": 32, "delay": 0.04, "duration": 4}}})
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({"action": "dispatch", "project": str(self.project),
+                                "user_request": "快速连续失败", "acceptance": ["暂停"]})
+            path = self.state_dir / (snap["task_id"] + ".json")
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                snap = json.loads(path.read_text())
+                if snap["status"] == "blocked_needs_decision" and not self.lock_files():
+                    break
+                time.sleep(0.05)
+            self.assertEqual((snap.get("decision") or {}).get("reason"), "repeated_failure_no_progress")
+            self.assertEqual(snap["failure_history"][-1]["attempt"], 2)
+            self.assert_process_dead(self.last_fake_pid())
+            self.assertEqual(self.lock_files(), [])
+        finally:
+            client.close()
+
+    def test_one_snapshot_cannot_prove_two_failures_even_if_spaced_apart(self) -> None:
+        self._check_failure_batches(split=False)
+
+    def test_tool_already_running_at_first_sample_is_not_a_new_attempt(self) -> None:
+        self._check_failure_batches(split=True)
+
+    def _check_failure_batches(self, split: bool) -> None:
+        self.set_scenario({"providers": {"fake": {"behavior": "fail_with_changes", "between_delay": 0.11,
+                                                   "wait_for_finish": split}}})
+        sched = P3Scheduler(SchedulerConfig.load(self.state_dir, str(self.config_path)))
+        sched._watch_stop.set()
+        task = {"id": "batch", "project": str(self.project), "allowed_scope": "项目目录内",
+                "status": "running", "current_provider": "fake", "current_model": "test"}
+        self.assertIsNone(sched._ensure_workspace(task))
+        before = sched._current_change_fingerprint(task)
+        rpc = PiRpc([str(self.pi_wrapper), "--mode", "rpc", "--provider", "fake", "--model", "test"],
+                    task["executor_workdir"], env=self.env)
+        sched._rpcs[task["id"]] = rpc
+        try:
+            self.assertTrue(rpc.send({"type": "prompt", "message": "test"}))
+            deadline = time.monotonic() + 3
+            if split:
+                while time.monotonic() < deadline:
+                    if any(r.get("toolCallId") == "fc1" for r in rpc.snapshot(0)[0]):
+                        break
+                    time.sleep(0.01)
+                sched._pump(task)
+                self.assertIn("fc1", sched._runtime_of(task)["active_tools"])
+                self.assertTrue(rpc.send({"type": "finish"}))
+            while time.monotonic() < deadline:
+                if any(r["type"] == "agent_settled" for r in rpc.snapshot(0)[0]):
+                    break
+                time.sleep(0.01)
+            self.assertNotEqual(before, sched._current_change_fingerprint(task))
+            sched._pump(task)
+            self.assertEqual([f["attempt"] for f in task["failure_history"]], [1, 1])
+            self.assertEqual(task["status"], "running")
+        finally:
+            rpc.close()
 
     def test_same_batch_failures_with_code_change_not_mispaused(self) -> None:
         self.seed_hub("both_available")

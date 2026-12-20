@@ -101,7 +101,7 @@ class PiRpc:
             except Exception:
                 continue
             if isinstance(obj, dict):
-                obj["_received_at"] = time.time()
+                obj["_received_at"] = time.monotonic()
             with self.lock:
                 self.records.append(obj)
 
@@ -791,11 +791,11 @@ class Scheduler:
         if rpc is None:
             return
         rt = self._runtime_of(task)
-        rt["pump_epoch"] = int(rt.get("pump_epoch") or 0) + 1
         records, rt["cursor"] = rpc.snapshot(rt["cursor"])
         if records:
             rt["last_event_at"] = time.time()
         changed = False
+        failure_sample = None
         for rec in records:
             rtype = rec.get("type")
             if rtype == "extension_ui_request" and rec.get("method") in ("select", "input", "confirm", "editor"):
@@ -840,7 +840,8 @@ class Scheduler:
                     changed = True
             elif rtype == "tool_execution_start":
                 tool_id = str(rec.get("toolCallId") or "")
-                info = {"toolName": rec.get("toolName"), "args": rec.get("args"), "started_at": _now()}
+                info = {"toolName": rec.get("toolName"), "args": rec.get("args"), "started_at": _now(),
+                        "start_received_at": rec.get("_received_at")}
                 rt.setdefault("active_tools", {})[tool_id] = info
                 rt.setdefault("pending_tools", {})[tool_id] = info
                 changed = True
@@ -854,12 +855,15 @@ class Scheduler:
                         "tool": rec.get("toolName"), "tool_call_id": rec.get("toolCallId"),
                         "is_error": False, "at": _now(),
                     }
-                    rt["failure_streak"] = 0
                     rt["last_failure_sig"] = None
-                    rt["last_failure_epoch"] = None
-                    rt["last_failure_observed_at"] = None
                 else:
-                    self._note_tool_failure(task, rt, rec, info)
+                    # 同批事件只能观察一次代码状态。采样时已经启动的工具不算下一轮。
+                    if failure_sample is None:
+                        failure_sample = (self._current_change_fingerprint(task), time.monotonic())
+                    self._note_tool_failure(task, rt, rec, info, *failure_sample)
+                    if rt.get("abort_for_repeat"):
+                        changed = True
+                        break
                 changed = True
             elif rtype == "auto_retry_start":
                 rt["retrying"] = True
@@ -895,7 +899,7 @@ class Scheduler:
             self._save(task)
 
     def _note_tool_failure(self, task: dict[str, Any], rt: dict[str, Any], rec: dict[str, Any],
-                           info: dict[str, Any]) -> None:
+                           info: dict[str, Any], changes_fp: str, sampled_at: float) -> None:
         tool_name = rec.get("toolName") or info.get("toolName")
         args = info.get("args")
         result = rec.get("result")
@@ -905,25 +909,17 @@ class Scheduler:
             error_text = str(result)
         error_excerpt = error_text[:300]
         args_summary = json.dumps(args, ensure_ascii=False)[:200] if args is not None else ""
-        changes_fp = self._current_change_fingerprint(task)
         signature = hashlib.sha256(json.dumps({
             "tool": tool_name, "args": args, "error": error_excerpt, "changes_fp": changes_fp,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
         history = task.setdefault("failure_history", [])
-        epoch = int(rt.get("pump_epoch") or 0)
-        observed_at = float(rec.get("_received_at") or time.time())
-        same_sig = rt.get("last_failure_sig") == signature
-        last_observed = rt.get("last_failure_observed_at")
-        close_in_time = (last_observed is not None and (observed_at - float(last_observed)) < 0.1)
-        # 失败事件间隔过短（尤其同一批读取）时，无法可靠区分各次执行时的代码状态：不累计连续无进展
-        if same_sig and not close_in_time and int(rt.get("failure_streak") or 0) >= 1:
-            attempt = int(rt.get("failure_streak") or 0) + 1
-        else:
-            attempt = 1
-        rt["last_failure_sig"] = signature
-        rt["last_failure_epoch"] = epoch
-        rt["last_failure_observed_at"] = observed_at
-        rt["failure_streak"] = attempt
+        if rt.get("last_failure_sig") != signature:
+            rt["last_failure_sig"] = signature
+            rt["first_failure_sample_at"] = sampled_at
+        # 同一签名保留第一次采样时间，快速连续输出也能跨采样识别无进展。
+        first_sample = rt["first_failure_sample_at"]
+        started = info.get("start_received_at")
+        attempt = 2 if changes_fp and started is not None and first_sample < started <= sampled_at else 1
         history.append({
             "signature": signature, "tool": tool_name, "args_summary": args_summary,
             "error": error_excerpt[:200], "changes_fp": changes_fp, "attempt": attempt, "at": _now(),
