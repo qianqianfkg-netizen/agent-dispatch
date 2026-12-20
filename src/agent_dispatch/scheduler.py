@@ -204,6 +204,7 @@ class Scheduler:
         self._in_flight: dict[str, int] = {}
         # 活跃阻塞步骤（如 verify / B2 审查）的可停止句柄
         self._active_blockers: dict[str, dict[str, Any]] = {}
+        self._drive_workers: set[str] = set()
         self._watch_stop = threading.Event()
         self._watcher = threading.Thread(target=self._watch_loop, daemon=True)
         self._watcher.start()
@@ -418,6 +419,7 @@ class Scheduler:
             "decision", "switch_trail", "last_successful_operation", "current_step",
             "question_answer", "last_question_answer", "question_send_failed", "stats",
             "acceptance", "user_request", "task_type", "allowed_scope", "created_at", "updated_at",
+            "controller", "controller_history", "queued_at", "queued_lock_root", "dequeued_at",
         )
         snap = {key: task.get(key) for key in fields if key in task}
         snap["task_id"] = task["id"]
@@ -825,6 +827,22 @@ class Scheduler:
     def _preflight(self, task: dict[str, Any]) -> None:
         pass
 
+    def _acquire_dispatch_lock(self, task: dict[str, Any], args: dict[str, Any]) -> str | None:
+        """P3 在 preflight 拷贝隔离副本前先取仓库写入锁；锁被占用时保存排队态。"""
+        return None
+
+    def _release_dispatch_lock(self, task: dict[str, Any]) -> None:
+        """派发失败/暂停时释放预取的写入锁。"""
+        pass
+
+    def _queue_notify_released(self, task: dict[str, Any]) -> None:
+        """任务释放写入锁后通知排队器尝试 FIFO 出队。"""
+        pass
+
+    def _watch_extra(self) -> None:
+        """后台监视线程每轮额外执行的钩子（队列出队等）。"""
+        pass
+
     def _initial_prompt(self, task: dict[str, Any]) -> str:
         return _compose_prompt(task)
 
@@ -944,6 +962,7 @@ class Scheduler:
             task["current_step"] = "failed"
             task["error"] = session_error
             self._save(task)
+            self._queue_notify_released(task)
             return
         self._on_pi_session_ready(task, extra_args)
         # 握手完成后才开始计模型等待，避免把 _wait_for_pi_session 算进 model_wait_sec
@@ -1173,12 +1192,14 @@ class Scheduler:
             task["current_step"] = "cancelled"
             task["switch_trail"].append({"from_provider": prev_provider, "to_provider": None, "reason": kind, "at": _now()})
             self._save(task)
+            self._queue_notify_released(task)
             return
         if kind == "model_mismatch":
             task["status"] = "failed"
             task["error"] = "实际 Provider/模型与要求的组合不一致，已停止（不静默换模型）"
             task["current_step"] = "failed"
             self._save(task)
+            self._queue_notify_released(task)
             return
         if kind == "session_mismatch":
             mismatch = self._runtime_of(task).get("session_mismatch") or {}
@@ -1188,6 +1209,7 @@ class Scheduler:
             )
             task["current_step"] = "failed"
             self._save(task)
+            self._queue_notify_released(task)
             return
         # switch to next untried pre-resolved provider (each provider once)
         plan = task.get("provider_plan") or []
@@ -1236,6 +1258,7 @@ class Scheduler:
         task["current_step"] = "blocked_needs_decision"
         task["error"] = None
         self._save(task)
+        self._queue_notify_released(task)
 
     def _watch_loop(self) -> None:
         while not self._watch_stop.wait(0.15):
@@ -1245,6 +1268,7 @@ class Scheduler:
                 for task_id in task_ids:
                     # 单个任务持其自己的 task_lock：只与同任务的 wait/reply/cancel 串行，
                     # 不阻塞其他任务，也避免与 wait/reply 并发抢读 cursor 或重复触发 B2 审查
+                    should_drive = False
                     with self._lock_for(task_id):
                         rpc = self._get_rpc(task_id)
                         if rpc is None:
@@ -1270,10 +1294,41 @@ class Scheduler:
                                 rt["abort_for_repeat"] = False
                                 rt["cleanup_executor"] = False
                                 self._save(task)
+                                self._queue_notify_released(task)
+                            elif (not self._is_in_flight(task_id)
+                                  and task.get("status") not in ("waiting_question", "blocked_needs_decision")
+                                  and (rt.get("settled") or rt.get("process_exited"))):
+                                # 派发方离线不调 wait/get 时，由后台安全推进结算与释放锁
+                                should_drive = True
                         except Exception:
                             continue
+                    if should_drive:
+                        self._spawn_background_drive(task_id)
             except Exception:
                 continue
+            try:
+                self._watch_extra()
+            except Exception:
+                continue
+
+    def _spawn_background_drive(self, task_id: str) -> None:
+        with self._registry_lock:
+            if task_id in self._drive_workers:
+                return
+            self._drive_workers.add(task_id)
+
+        def worker() -> None:
+            try:
+                task = self._load(task_id)
+                if task is not None and task.get("status") not in ("cancelled", "failed", "completed"):
+                    self._drive(task)
+            except Exception:
+                pass
+            finally:
+                with self._registry_lock:
+                    self._drive_workers.discard(task_id)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _drive(self, task: dict[str, Any]) -> None:
         """Pump until terminal/question/blocked or needs wait."""
@@ -1332,6 +1387,8 @@ class Scheduler:
                 self._release_write_lock(task)
                 rt["abort_for_repeat"] = False
                 rt["cleanup_executor"] = False
+                self._save(task)
+                self._queue_notify_released(task)
                 return
             if task["status"] in ("waiting_question", "blocked_needs_decision", "cancelled", "failed", "completed"):
                 return
@@ -1352,6 +1409,7 @@ class Scheduler:
                 task["current_step"] = "completed"
                 task["error"] = None
                 self._save(task)
+                self._queue_notify_released(task)
                 return
             self._finish_failure(task, kind)
             if task["status"] in ("blocked_needs_decision", "cancelled", "failed"):
@@ -1369,6 +1427,7 @@ class Scheduler:
         acceptance = args.get("acceptance")
         if isinstance(acceptance, str):
             acceptance = [acceptance]
+        controller = str(args.get("controller") or "local")
         task: dict[str, Any] = {
             "id": task_id, "status": "created", "project": project,
             "user_request": str(args.get("user_request") or ""),
@@ -1378,6 +1437,8 @@ class Scheduler:
             "provider_order": args.get("provider_order"),
             "current_provider": None, "current_model": None, "actual_provider": None, "actual_model": None,
             "session_id": None, "result": "", "error": None, "question": None, "decision": None,
+            "controller": controller,
+            "controller_history": [{"controller": controller, "action": "dispatch", "at": _now()}],
             "switch_trail": [], "tried_providers": [], "provider_plan": [],
             "last_successful_operation": None, "current_step": "resolving_provider",
             "created_at": _now(), "updated_at": _now(),
@@ -1401,9 +1462,15 @@ class Scheduler:
         # 整仓拷贝（_preflight）是长耗时阻塞步骤：先释放该任务的 task_lock，
         # 不持 registry 锁，也不阻塞其他任务
         with self._lock_for(task_id):
+            lock_error = self._acquire_dispatch_lock(task, args)
+            if lock_error is not None:
+                self._save(task)
+                return self._snapshot(task)
             self._call_blocking(task, lambda: self._preflight(task))
             self._save(task)
             if task.get("status") in ("failed", "blocked_needs_decision"):
+                self._release_dispatch_lock(task)
+                self._save(task)
                 return self._snapshot(task)
             usable, skipped = self._resolve_providers(task)
             task["provider_plan"] = usable
@@ -1411,10 +1478,13 @@ class Scheduler:
                 task["status"] = "blocked_needs_decision"
                 task["decision"] = self._decision(task, skipped, "no_available_provider", locked=bool(task.get("locked_provider")))
                 task["current_step"] = "blocked_needs_decision"
+                self._release_dispatch_lock(task)
                 self._save(task)
                 return self._snapshot(task)
             provider, exact_model = usable[0]
             self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
+            if task.get("status") != "running" or not self._get_rpc(task_id):
+                self._release_dispatch_lock(task)
             self._save(task)
             return self._snapshot(task)
 
@@ -1457,14 +1527,55 @@ class Scheduler:
         task["current_step"] = "blocked_needs_decision"
         self._save(task)
 
-    def reply(self, task_id: str, answer: str) -> dict[str, Any]:
-        with self._lock_for(task_id):
-            return self._reply_locked(task_id, answer)
+    @staticmethod
+    def _controller_of(task: dict[str, Any]) -> str:
+        return str(task.get("controller") or "local")
 
-    def _reply_locked(self, task_id: str, answer: str) -> dict[str, Any]:
+    def _apply_controller_change(self, task: dict[str, Any], controller: str, trigger: str) -> bool:
+        previous = self._controller_of(task)
+        if controller == previous:
+            return False
+        task["controller"] = controller
+        task.setdefault("controller_history", []).append({
+            "controller": controller, "previous": previous, "action": trigger, "at": _now(),
+        })
+        return True
+
+    def _rejected_controller(self, task_id: str, task: dict[str, Any] | None, owner: str | None) -> dict[str, Any]:
+        error = f"任务控制权归属于 {owner}，请先 takeover 接管"
+        return {
+            "task_id": task_id, "status": task.get("status") if task else None,
+            "controller": owner, "error": error, "rejected": True,
+        }
+
+    def _reply_rejected(self, task_id: str, task: dict[str, Any], detail: str | None = None) -> dict[str, Any]:
+        error = detail or f"任务当前状态 {task.get('status')} 不可回答（问题已答复或已离开待答状态）"
+        return {
+            "task_id": task_id, "status": task.get("status"),
+            "controller": self._controller_of(task), "error": error, "rejected": True,
+        }
+
+    def reply(self, task_id: str, answer: str, controller: str | None = None,
+              takeover: bool = False) -> dict[str, Any]:
+        controller = str(controller or "local")
+        with self._lock_for(task_id):
+            return self._reply_locked(task_id, answer, controller=controller, takeover=takeover)
+
+    def _reply_locked(self, task_id: str, answer: str, controller: str = "local",
+                      takeover: bool = False) -> dict[str, Any]:
         task = self._load(task_id)
         if task is None:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+        owner = self._controller_of(task)
+        if controller != owner and not takeover:
+            return self._rejected_controller(task_id, task, owner)
+        answerable = ((task.get("status") == "waiting_question" and task.get("question"))
+                      or task.get("status") == "blocked_needs_decision")
+        if not answerable:
+            return self._reply_rejected(task_id, task)
+        if controller != owner:
+            self._apply_controller_change(task, controller, "takeover_reply")
+            self._save(task)
         if task["status"] == "waiting_question" and task.get("question"):
             rpc = self._get_rpc(task_id)
             rt = self._runtime_of(task)
@@ -1477,6 +1588,7 @@ class Scheduler:
                     rpc.close(timeout=0.5)
                 self._release_write_lock(task)
                 self._save(task)
+                self._queue_notify_released(task)
                 return self._snapshot(task)
             qid = task["question"]["id"]
             method = task["question"].get("method")
@@ -1494,6 +1606,7 @@ class Scheduler:
                 rpc.close(timeout=0.5)
                 self._release_write_lock(task)
                 self._save(task)
+                self._queue_notify_released(task)
                 return self._snapshot(task)
             answered_question = task.get("question")
             task["question"] = None
@@ -1507,7 +1620,7 @@ class Scheduler:
             return self._snapshot(task)
         if task["status"] == "blocked_needs_decision":
             return self._handle_decision(task, str(answer))
-        return self._snapshot(task)
+        return self._reply_rejected(task_id, task)
 
     def _handle_decision(self, task: dict[str, Any], answer: str) -> dict[str, Any]:
         decision = task.get("decision") or {}
@@ -1658,17 +1771,36 @@ class Scheduler:
         task["current_step"] = reason
         task["question"] = None
         self._save(task)
+        self._queue_notify_released(task)
         return True
 
-    def cancel(self, task_id: str) -> dict[str, Any]:
-        # 先置 cancel_requested 并停止该任务当前的阻塞步骤（verify / B2 审查），
-        # 再取 task_lock 完成停止；此时阻塞方释放了 task_lock，cancel 能及时生效。
-        self._request_cancel(task_id)
+    def takeover(self, task_id: str, controller: str | None = None) -> dict[str, Any]:
+        controller = str(controller or "local")
+        with self._lock_for(task_id):
+            task = self._load(task_id)
+            if task is None:
+                return {"task_id": task_id, "status": "not_found", "error": "unknown task_id", "rejected": True}
+            if self._apply_controller_change(task, controller, "takeover"):
+                self._save(task)
+            return self._snapshot(task)
+
+    def cancel(self, task_id: str, controller: str | None = None,
+               takeover: bool = False) -> dict[str, Any]:
+        controller = str(controller or "local")
+        # 先校验控制权再置 cancel_requested；持 task_lock 串行化控制权变更，
+        # 阻塞步骤（verify / B2 审查）已释放 task_lock，cancel 仍能及时生效。
         with self._lock_for(task_id):
             task = self._load(task_id)
             if task is None:
                 return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+            owner = self._controller_of(task)
+            if controller != owner:
+                if not takeover:
+                    return self._rejected_controller(task_id, task, owner)
+                self._apply_controller_change(task, controller, "takeover_cancel")
+                self._save(task)
             if task.get("status") in ("completed", "failed", "cancelled"):
                 return self._snapshot(task)
+            self._request_cancel(task_id)
             self._stop_task(task, reason="cancelled", approval_status="revoked")
             return self._snapshot(task)

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,183 @@ class P3Scheduler(Scheduler):
         super().__init__(config)
         self._baselines: dict[str, dict[str, bytes]] = {}
         self._staging: dict[str, dict[str, Any]] = {}
+        self._queue_notify_lock = threading.Lock()
+        self._queue_pending_roots: set[str] = set()
+        self._queue_processing: set[str] = set()
+
+    # ------------------------------------------------------------------ write queue
+    def _acquire_dispatch_lock(self, task: dict[str, Any], args: dict[str, Any]) -> str | None:
+        """在 preflight 拷贝隔离副本前先取仓库写入锁；被占用时保存排队态，不提前拷贝。"""
+        lock_error = self._acquire_write_lock(task)
+        if lock_error is None:
+            return None
+        task["status"] = "blocked_needs_decision"
+        task["current_step"] = "blocked_needs_decision"
+        task["decision"] = {
+            "reason": "repo_locked", "detail": lock_error, "locked": False, "skipped": [],
+            "options": [{"id": "stop_task", "label": "停止并交 A 处理"}],
+        }
+        task["queued_at"] = round(time.time(), 6)
+        task["queued_seq"] = time.time_ns()
+        task["queued_lock_root"] = self._lock_root_for(task["project"])
+        task["queued_args"] = copy.deepcopy(dict(args or {}))
+        return lock_error
+
+    def _release_dispatch_lock(self, task: dict[str, Any]) -> None:
+        if task.get("write_lock"):
+            self._release_write_lock(task)
+        self._queue_notify_released(task)
+
+    def _enqueue_queue_root(self, root: str) -> None:
+        if not root:
+            return
+        with self._queue_notify_lock:
+            self._queue_pending_roots.add(root)
+
+    def _queue_notify_released(self, task: dict[str, Any]) -> None:
+        if task.get("write_lock"):
+            return
+        project = task.get("project")
+        if not project:
+            return
+        try:
+            root = self._lock_root_for(str(project))
+        except Exception:
+            return
+        self._enqueue_queue_root(root)
+
+    def _watch_extra(self) -> None:
+        with self._queue_notify_lock:
+            roots = list(self._queue_pending_roots)
+            self._queue_pending_roots.clear()
+        for root in roots:
+            with self._queue_notify_lock:
+                if root in self._queue_processing:
+                    self._queue_pending_roots.add(root)
+                    continue
+                self._queue_processing.add(root)
+            threading.Thread(target=self._run_queue_root, args=(root,), daemon=True).start()
+
+    def _run_queue_root(self, root: str) -> None:
+        try:
+            claimed = self._claim_next_queued(root)
+            if claimed is not None:
+                task, args = claimed
+                self._run_queued_task(task, args)
+        except Exception:
+            pass
+        finally:
+            with self._queue_notify_lock:
+                self._queue_processing.discard(root)
+
+    def _claim_next_queued(self, root: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        candidates: list[tuple[float, float, float, str]] = []
+        try:
+            paths = list(self.cfg.state_dir.glob("*.json"))
+        except Exception:
+            paths = []
+        for path in paths:
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+            if (data.get("status") == "blocked_needs_decision"
+                    and decision.get("reason") == "repo_locked"
+                    and isinstance(data.get("queued_args"), dict)
+                    and data.get("queued_lock_root") == root
+                    and isinstance(data.get("id"), str)):
+                candidates.append((float(data.get("queued_at") or 0.0),
+                                   float(data.get("queued_seq") or 0.0),
+                                   float(data.get("created_at") or 0.0), data["id"]))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        for _, _, _, tid in candidates:
+            with self._lock_for(tid):
+                with self._task_guard(tid):
+                    task = self._load(tid)
+                    if task is None:
+                        continue
+                    decision = task.get("decision") if isinstance(task.get("decision"), dict) else {}
+                    if (task.get("status") != "blocked_needs_decision"
+                            or decision.get("reason") != "repo_locked"
+                            or not isinstance(task.get("queued_args"), dict)
+                            or task.get("queued_lock_root") != root
+                            or self._cancelled_on_disk(task)):
+                        continue
+                    lock_error = self._acquire_write_lock(task)
+                    if lock_error is not None:
+                        # 其他任务已接走锁：保持排队，等下一次释放通知；不重复启动
+                        return None
+                    args = copy.deepcopy(task.pop("queued_args"))
+                    task["dequeued_at"] = _now()
+                    task["decision"] = None
+                    task["status"] = "created"
+                    task["current_step"] = "resolving_provider"
+                    task["error"] = None
+                    self._prepare_task(task, args)
+                    if not self._save(task):
+                        self._release_write_lock(task)
+                        continue
+                    return task, args
+        return None
+
+    def _run_queued_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
+        tid = task["id"]
+        with self._lock_for(tid):
+            if self._cancelled_on_disk(task) or task.get("status") in ("cancelled", "failed", "completed"):
+                if task.get("write_lock"):
+                    self._release_write_lock(task)
+                self._save(task)
+                self._queue_notify_released(task)
+                return
+            try:
+                self._call_blocking(task, lambda: self._preflight(task))
+            except Exception as exc:  # noqa: BLE001
+                task["status"] = "failed"
+                task["current_step"] = "failed"
+                task["error"] = f"排队出队预检失败: {exc}"
+                if task.get("write_lock"):
+                    self._release_write_lock(task)
+                self._save(task)
+                self._queue_notify_released(task)
+                return
+            if self._cancelled_on_disk(task) or task.get("cancel_requested") or task.get("status") == "cancelled":
+                if task.get("write_lock"):
+                    self._release_write_lock(task)
+                self._save(task)
+                self._queue_notify_released(task)
+                return
+            self._save(task)
+            if task.get("status") in ("failed", "blocked_needs_decision"):
+                if task.get("write_lock"):
+                    self._release_write_lock(task)
+                self._save(task)
+                self._queue_notify_released(task)
+                return
+            usable, skipped = self._resolve_providers(task)
+            task["provider_plan"] = usable
+            if not usable:
+                if task.get("write_lock"):
+                    self._release_write_lock(task)
+                task["status"] = "blocked_needs_decision"
+                task["decision"] = self._decision(task, skipped, "no_available_provider",
+                                                  locked=bool(task.get("locked_provider")))
+                task["current_step"] = "blocked_needs_decision"
+                self._save(task)
+                self._queue_notify_released(task)
+                return
+            provider, exact_model = usable[0]
+            self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
+            self._save(task)
+            if task.get("status") != "running" or not self._get_rpc(tid):
+                if task.get("write_lock"):
+                    self._release_write_lock(task)
+                self._save(task)
+                self._queue_notify_released(task)
 
     def _save(self, task: dict[str, Any]) -> None:
         if task["status"] in ("failed", "cancelled", "completed"):
@@ -45,7 +224,7 @@ class P3Scheduler(Scheduler):
             staging = self._staging.pop(task["id"], None)
             if staging:
                 shutil.rmtree(Path(staging["workdir"]).parent, ignore_errors=True)
-        super()._save(task)
+        return super()._save(task)
 
     def _needs_bugfix_skill(self, task: dict[str, Any]) -> bool:
         return task.get("task_type") in BUGFIX_TYPES
@@ -1116,6 +1295,7 @@ class P3Scheduler(Scheduler):
                 "created_at", "expires_at", "status")}
         task["decision"] = decision
         self._save(task)
+        self._queue_notify_released(task)
 
     def _handle_decision(self, task: dict[str, Any], answer: str) -> dict[str, Any]:
         decision = task.get("decision") or {}
@@ -1236,3 +1416,4 @@ class P3Scheduler(Scheduler):
             + f"；验证 exit={verification.get('exit_code')}"
         )
         self._save(task)
+        self._queue_notify_released(task)

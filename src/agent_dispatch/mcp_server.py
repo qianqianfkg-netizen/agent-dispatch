@@ -9,6 +9,7 @@ import argparse
 import fcntl
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -25,6 +26,7 @@ except ImportError:  # run as a script
 
 CONNECTION_ERRORS = (FileNotFoundError, ConnectionRefusedError, BrokenPipeError,
                      ConnectionResetError, TimeoutError)
+PROCESS_CONTROLLER = f"mcp-{os.getpid()}-{secrets.token_hex(4)}"
 
 
 class DaemonConfigMismatch(RuntimeError):
@@ -37,16 +39,21 @@ TOOL_SPEC = {
         "dispatch (fields project, user_request, acceptance, task_type?, allowed_scope?, "
         "executor?, model?, provider?, provider_order?); "
         "wait (task_id, timeout_sec) wait for key events/completion/question/decision; "
-        "reply (task_id, answer) answer a Pi question or a blocked decision option; "
-        "get (task_id) read status; cancel (task_id) abort. Always returns JSON text."
+        "reply (task_id, answer, takeover?) answer a Pi question or a blocked decision option; "
+        "get (task_id) read status; cancel (task_id, takeover?) abort; "
+        "takeover (task_id) switch the single controller for this task without restarting Pi. "
+        "Optional controller identifies the calling host; defaults to a unique id per MCP process. "
+        "Always returns JSON text."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["dispatch", "wait", "reply", "get", "cancel"]},
+            "action": {"type": "string", "enum": ["dispatch", "wait", "reply", "get", "cancel", "takeover"]},
             "task_id": {"type": "string"},
             "timeout_sec": {"type": "number"},
             "answer": {"type": "string"},
+            "takeover": {"type": "boolean"},
+            "controller": {"type": "string"},
             "project": {"type": "string"},
             "user_request": {"type": "string"},
             "verify_command": {"type": "string"},
@@ -280,12 +287,13 @@ def call(scheduler, args: dict) -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
                 "isError": True}
+    is_error = isinstance(result, dict) and bool(result.get("rejected"))
     return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
-            "isError": False}
+            "isError": is_error}
 
 
 def handle(socket_path: Path, msg: dict, state_dir: Path | None = None,
-           config_path: str | None = None) -> None:
+           config_path: str | None = None, default_controller: str | None = None) -> None:
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
@@ -303,15 +311,18 @@ def handle(socket_path: Path, msg: dict, state_dir: Path | None = None,
     elif method == "tools/call":
         params = msg.get("params") or {}
         if params.get("name") == "agent_dispatch":
-            arguments = params.get("arguments") or {}
+            arguments = dict(params.get("arguments") or {})
+            if not arguments.get("controller"):
+                arguments["controller"] = default_controller or PROCESS_CONTROLLER
             try:
                 target_state = state_dir
                 if target_state is None:
                     target_state = Path(os.environ.get("AGENT_DISPATCH_STATE_DIR") or os.path.expanduser(
                         "~/.local/state/agent-dispatch")).expanduser().resolve()
                 result_value = _daemon_call(target_state, config_path, arguments)
+                is_error = isinstance(result_value, dict) and bool(result_value.get("rejected"))
                 result = {"content": [{"type": "text", "text": json.dumps(
-                    result_value, ensure_ascii=False)}], "isError": False}
+                    result_value, ensure_ascii=False)}], "isError": is_error}
             except Exception as exc:  # noqa: BLE001
                 result = {"content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
                           "isError": True}
@@ -327,7 +338,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-dir", default=None)
     ap.add_argument("--config", default=None)
+    ap.add_argument("--controller", default=None)
     args = ap.parse_args()
+    default_controller = args.controller or PROCESS_CONTROLLER
     state_dir = Path(args.state_dir or os.environ.get("AGENT_DISPATCH_STATE_DIR")
                      or os.path.expanduser("~/.local/state/agent-dispatch")).expanduser().resolve()
     config_path = str(Path(args.config).expanduser().resolve()) if args.config else None
@@ -346,7 +359,8 @@ def main() -> int:
                 msg = json.loads(line)
             except Exception:
                 continue
-            handle(socket_path, msg, state_dir=state_dir, config_path=config_path)
+            handle(socket_path, msg, state_dir=state_dir, config_path=config_path,
+                   default_controller=default_controller)
     finally:
         # 仅注销宿主存在标记；单个 MCP 宿主退出不得关闭共享 daemon
         # （daemon 由空闲超时自行退出，__shutdown_if_idle 仅作显式运维/替换用）。

@@ -156,6 +156,11 @@ class P5Tests(P5TestBase):
             self.assertEqual(got.get("user_request"), "需要跨宿主接管的问题")
             self.assertEqual(got.get("session_id"), session_before)
             self.assertTrue(got.get("question"))
+            taken = client_b.call({"action": "takeover", "task_id": tid})
+            self.assertNotEqual(taken.get("controller"), got.get("controller"))
+            self.assertEqual(len(taken.get("controller_history") or []), 2)
+            self.assertEqual(len(self.fake_starts()), 1, "takeover 不得启动新的 Pi")
+            self.assertEqual(len(self.fake_prompts()), 1, "takeover 不得重发原 prompt")
             snap = client_b.call({"action": "reply", "task_id": tid, "answer": "B 方案"})
             snap = self.wait_until(client_b, tid, timeout=15)
             self.assertEqual(snap["status"], "completed", snap)
@@ -178,6 +183,7 @@ class P5Tests(P5TestBase):
                 "action": "dispatch", "project": str(self.project),
                 "user_request": "并发接管回答", "acceptance": ["完成"],
                 "task_type": "general", "model": "deepseek-v4.1-flash",
+                "controller": "shared-concurrent-controller",
             })
             tid = snap["task_id"]
             snap = self.wait_until(client_a, tid, timeout=15)
@@ -186,7 +192,8 @@ class P5Tests(P5TestBase):
             lock = threading.Lock()
 
             def do_reply(client: McpClient, answer: str) -> None:
-                res = client.call({"action": "reply", "task_id": tid, "answer": answer})
+                res = client.call({"action": "reply", "task_id": tid, "answer": answer,
+                                   "controller": "shared-concurrent-controller"})
                 with lock:
                     results.append(res)
 
@@ -194,6 +201,11 @@ class P5Tests(P5TestBase):
             t2 = threading.Thread(target=do_reply, args=(client_b, "B 方案"))
             t1.start(); t2.start(); t1.join(15); t2.join(15)
             self.assertFalse(t1.is_alive() or t2.is_alive())
+            accepted = [r for r in results if not r.get("rejected") and not r.get("error")]
+            rejected = [r for r in results if r.get("rejected")]
+            self.assertEqual(len(accepted), 1, f"并发回答必须恰有 1 个成功: {results}")
+            self.assertEqual(len(rejected), 1, f"后到回答必须明确被拒绝: {results}")
+            self.assertIn("不可回答", rejected[0].get("error", ""))
             snap = self.wait_until(client_a, tid, timeout=15)
             self.assertEqual(snap["status"], "completed", snap)
             self.assertIn(snap["result"], ("ANSWER:A 方案", "ANSWER:B 方案"))
@@ -223,6 +235,12 @@ class P5Tests(P5TestBase):
             self.assertEqual(second["status"], "blocked_needs_decision", second)
             self.assertEqual(second["decision"]["reason"], "repo_locked")
             self.assertEqual(second["progress"]["classification"], "queued")
+            self.assertTrue(second.get("queued_at"))
+            self.assertTrue(second.get("queued_lock_root"))
+            raw_second = json.loads((self.state_dir / f"{second['task_id']}.json").read_text(encoding="utf-8"))
+            self.assertIsInstance(raw_second.get("queued_args"), dict, "排队态必须持久化原始派活参数")
+            self.assertFalse((self.state_dir / "work" / second["task_id"]).exists(),
+                             "获锁前不得提前复制隔离副本与基线")
             first_id, second_id = first["task_id"], second["task_id"]
             self.assertEqual(len(self.fake_starts()), 1)
         finally:
@@ -237,10 +255,247 @@ class P5Tests(P5TestBase):
             running = client_b.call({"action": "get", "task_id": first_id})
             self.assertEqual(running["status"], "waiting_question", running)
             self.assertEqual(len(self.fake_starts()), 1, "同一仓库同一时间只能有一个写入者")
-            client_b.call({"action": "cancel", "task_id": first_id})
-            client_b.call({"action": "cancel", "task_id": second_id})
+            # 非当前控制方直接取消被拒绝；先取消排队任务再接管取消持锁任务
+            refused = client_b.call({"action": "cancel", "task_id": first_id})
+            self.assertTrue(refused.get("rejected"), refused)
+            self.assertIn("任务控制权归属于", refused.get("error", ""))
+            client_b.call({"action": "takeover", "task_id": second_id})
+            cancelled_second = client_b.call({"action": "cancel", "task_id": second_id})
+            self.assertEqual(cancelled_second["status"], "cancelled", cancelled_second)
+            client_b.call({"action": "takeover", "task_id": first_id})
+            cancelled_first = client_b.call({"action": "cancel", "task_id": first_id})
+            self.assertEqual(cancelled_first["status"], "cancelled", cancelled_first)
         finally:
             client_b.close()
+
+
+    def test_single_controller_takeover_rejects_other_host(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({"providers": {"workbuddy-global": {"behavior": "ask_question"}},
+                           "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}]})
+        client_a = McpClient(self.env, self.state_dir, self.config_path)
+        client_b = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "单控制方接管", "acceptance": ["回答后完成"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            snap = self.wait_until(client_a, tid, timeout=15)
+            self.assertEqual(snap["status"], "waiting_question", snap)
+            controller_a = snap.get("controller")
+            self.assertTrue(controller_a)
+            self.assertEqual(len(snap.get("controller_history") or []), 1)
+            # 非当前控制方直接 reply / cancel 必须明确拒绝
+            for action, extra in (("reply", {"answer": "B 方案"}), ("cancel", {})):
+                refused = client_b.call({"action": action, "task_id": tid, **extra})
+                self.assertTrue(refused.get("rejected"), refused)
+                self.assertIn("任务控制权归属于", refused.get("error", ""))
+                self.assertIn("takeover", refused.get("error", ""))
+            still = client_a.call({"action": "get", "task_id": tid})
+            self.assertEqual(still["status"], "waiting_question", still)
+            self.assertEqual(len(self.fake_starts()), 1, "拒绝期间不得启动/重启执行器")
+            # 显式 takeover：切换 controller、不重发 prompt、不另起 Pi
+            taken = client_b.call({"action": "takeover", "task_id": tid})
+            self.assertNotEqual(taken.get("controller"), controller_a)
+            controller_b = taken.get("controller")
+            self.assertEqual(len(taken.get("controller_history") or []), 2)
+            self.assertEqual(taken["controller_history"][-1].get("action"), "takeover")
+            self.assertEqual(taken["status"], "waiting_question", taken)
+            self.assertEqual(len(self.fake_starts()), 1)
+            self.assertEqual(len(self.fake_prompts()), 1)
+            answered = client_b.call({"action": "reply", "task_id": tid, "answer": "B 方案"})
+            self.assertFalse(answered.get("rejected"), answered)
+            snap = self.wait_until(client_b, tid, timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["result"], "ANSWER:B 方案")
+            self.assertEqual(snap.get("controller"), controller_b)
+            self.assertEqual(len(self.fake_starts()), 1, "接管后回答不得再启动一个 B1")
+            self.assertEqual(len(self.fake_prompts()), 1, "接管不得重发原任务 prompt")
+            # 接管后原宿主 A 再 cancel / reply 必须被明确拒绝
+            for action, extra in (("cancel", {}), ("reply", {"answer": "A 方案"})):
+                refused = client_a.call({"action": action, "task_id": tid, **extra})
+                self.assertTrue(refused.get("rejected"), refused)
+                self.assertIn("任务控制权归属于", refused.get("error", ""))
+                self.assertIn(str(controller_b), refused.get("error", ""))
+            final = client_b.call({"action": "get", "task_id": tid})
+            self.assertEqual(final["status"], "completed", final)
+            self.assertEqual(len(self.fake_starts()), 1)
+        finally:
+            client_a.close()
+            client_b.close()
+
+
+    def test_reply_and_cancel_accept_explicit_takeover_flag(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({"providers": {"workbuddy-global": {"behavior": "ask_question"}},
+                           "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}]})
+        client_a = McpClient(self.env, self.state_dir, self.config_path)
+        client_b = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            first = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "takeover flag 回答", "acceptance": ["完成"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            first_id = first["task_id"]
+            first = self.wait_until(client_a, first_id, timeout=15)
+            self.assertEqual(first["status"], "waiting_question", first)
+            answered = client_b.call({"action": "reply", "task_id": first_id,
+                                      "answer": "B 方案", "takeover": True})
+            self.assertFalse(answered.get("rejected"), answered)
+            self.assertNotEqual(answered.get("controller"), first.get("controller"))
+            self.assertEqual(answered["controller_history"][-1].get("action"), "takeover_reply")
+            snap = self.wait_until(client_b, first_id, timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["result"], "ANSWER:B 方案")
+            self.assertEqual(len(self.fake_starts()), 1)
+            self.assertEqual(len(self.fake_prompts()), 1)
+            second = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "takeover flag 取消", "acceptance": ["取消"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            second_id = second["task_id"]
+            second = self.wait_until(client_a, second_id, timeout=15)
+            self.assertEqual(second["status"], "waiting_question", second)
+            cancelled = client_b.call({"action": "cancel", "task_id": second_id, "takeover": True})
+            self.assertEqual(cancelled["status"], "cancelled", cancelled)
+            self.assertEqual(cancelled["controller_history"][-1].get("action"), "takeover_cancel")
+            self.assertEqual(len(self.fake_starts()), 2)
+        finally:
+            client_a.close()
+            client_b.close()
+
+    def test_queued_writer_auto_dequeues_after_holder_completes_with_latest_repo(self) -> None:
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "30"
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"sleep": 0.8, "write_files": {"t1.txt": "from-t1\n"}, "final_text": "T1_DONE"},
+                {"write_files": {"t2.txt": "from-t2\n"}, "final_text": "T2_DONE"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client_a = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            first = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "持锁写任务 T1", "acceptance": ["生成 t1.txt"],
+                "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
+            })
+            self.assertEqual(first["status"], "running", first)
+            second = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "排队写任务 T2", "acceptance": ["生成 t2.txt"],
+                "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
+            })
+            first_id, second_id = first["task_id"], second["task_id"]
+            self.assertEqual(second["status"], "blocked_needs_decision", second)
+            self.assertEqual(second["decision"]["reason"], "repo_locked")
+            self.assertEqual(second["progress"]["classification"], "queued")
+            self.assertTrue(second.get("queued_at"))
+            self.assertTrue(second.get("queued_lock_root"))
+            raw_second = json.loads((self.state_dir / f"{second_id}.json").read_text(encoding="utf-8"))
+            self.assertIsInstance(raw_second.get("queued_args"), dict)
+            self.assertFalse((self.state_dir / "work" / second_id).exists(),
+                             "排队期间不得提前复制 T2 隔离副本/基线")
+            self.assertEqual(len(self.fake_starts()), 1, "T1 持锁时不得启动第二个 Pi")
+        finally:
+            client_a.close()
+        # 派发方离线、不调用 wait/get：后台 watcher 必须推进 T1 结算、释放锁并自动出队 T2
+        deadline = time.time() + 25
+        first_raw: dict = {}
+        second_raw: dict = {}
+        while time.time() < deadline:
+            try:
+                first_raw = json.loads((self.state_dir / f"{first_id}.json").read_text(encoding="utf-8"))
+                second_raw = json.loads((self.state_dir / f"{second_id}.json").read_text(encoding="utf-8"))
+            except Exception:
+                time.sleep(0.1)
+                continue
+            if first_raw.get("status") == "completed" and second_raw.get("status") == "completed":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"排队任务未自动出队完成: T1={first_raw.get('status')} T2={second_raw.get('status')}")
+        self.assertEqual((self.project / "t1.txt").read_text(encoding="utf-8"), "from-t1\n")
+        self.assertEqual((self.project / "t2.txt").read_text(encoding="utf-8"), "from-t2\n")
+        # T2 必须基于 T1 落盘后的最新仓库建立基线，不把 T1 的 t1.txt 算进 T2 改动
+        self.assertEqual(second_raw.get("changes", {}).get("added"), ["t2.txt"], second_raw.get("changes"))
+        self.assertNotIn("t1.txt", second_raw.get("changes", {}).get("files") or [])
+        self.assertTrue(second_raw.get("dequeued_at"))
+        starts = self.fake_starts()
+        self.assertEqual(len(starts), 4, f"T1/T2 各 B1+审查: {starts}")
+        prompts = self.fake_prompts()
+        self.assertEqual(len(prompts), 4, f"T1/T2 各 B1+审查 prompt: {prompts}")
+        self.assertNotEqual(prompts[0].get("session"), prompts[2].get("session"), "T2 必须是新的 B1 会话")
+        client_b = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            q1 = client_b.call({"action": "get", "task_id": first_id})
+            q2 = client_b.call({"action": "get", "task_id": second_id})
+            self.assertEqual(q1["status"], "completed", q1)
+            self.assertEqual(q2["status"], "completed", q2)
+            self.assertEqual(q2.get("controller"), second_raw.get("controller"))
+        finally:
+            client_b.close()
+            self.shutdown_daemon()
+
+
+    def test_queued_writer_auto_dequeues_after_holder_cancel(self) -> None:
+        self.env["AGENT_DISPATCH_DAEMON_IDLE_SEC"] = "30"
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {
+                "workbuddy-global": {"behavior": "ask_question"},
+                "workbuddy": {"behavior": "success", "final_text": "T2_DONE", "write_file": "t2.txt"},
+            },
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client_a = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            first = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "持锁等待回答 T1", "acceptance": ["等待回答"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+            })
+            first_id = first["task_id"]
+            first = self.wait_until(client_a, first_id, timeout=15)
+            self.assertEqual(first["status"], "waiting_question", first)
+            second = client_a.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "取消后出队 T2", "acceptance": ["生成 t2.txt"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+                "provider": "workbuddy", "verify_command": "true",
+            })
+            second_id = second["task_id"]
+            self.assertEqual(second["status"], "blocked_needs_decision", second)
+            self.assertEqual(second["decision"]["reason"], "repo_locked")
+            self.assertEqual(second["progress"]["classification"], "queued")
+            self.assertFalse((self.state_dir / "work" / second_id).exists())
+            self.assertEqual(len(self.fake_starts()), 1)
+            cancelled = client_a.call({"action": "cancel", "task_id": first_id})
+            self.assertEqual(cancelled["status"], "cancelled", cancelled)
+        finally:
+            client_a.close()
+        deadline = time.time() + 20
+        second_raw: dict = {}
+        while time.time() < deadline:
+            try:
+                second_raw = json.loads((self.state_dir / f"{second_id}.json").read_text(encoding="utf-8"))
+            except Exception:
+                second_raw = {}
+            if second_raw.get("status") == "completed":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"取消持锁任务后排队任务未自动出队完成: {second_raw.get('status')}")
+        self.assertEqual((self.project / "t2.txt").read_text(encoding="utf-8").splitlines(), ["write"])
+        self.assertEqual(second_raw.get("changes", {}).get("added"), ["t2.txt"], second_raw.get("changes"))
+        starts = self.fake_starts()
+        self.assertEqual(len(starts), 3, f"T1 已取消（仅 B1）+ T2 B1+审查: {starts}")
+        self.shutdown_daemon()
 
     def test_stats_unknown_are_none_not_zero_without_usage(self) -> None:
         self.seed_hub("both_available")
@@ -477,6 +732,7 @@ class P5Tests(P5TestBase):
             got = client_b.call({"action": "get", "task_id": tid})
             self.assertEqual(got["status"], "waiting_question", got)
             self.assertEqual(got["session_id"], session_before)
+            client_b.call({"action": "takeover", "task_id": tid})
             snap = client_b.call({"action": "reply", "task_id": tid, "answer": "B 方案"})
             snap = self.wait_until(client_b, tid, timeout=15)
             self.assertEqual(snap["status"], "completed", snap)
@@ -581,7 +837,9 @@ class P5Tests(P5TestBase):
             still = json.loads(task_a_path.read_text(encoding="utf-8"))
             self.assertEqual(still.get("status"), "reviewing")
             self.assertIsNone(still.get("verification"), "任务 A 应仍在验证中，证明与 B 的 get 重叠")
-            # 同时 cancel 任务 A 也能及时生效（不被长阻塞卡住）
+            # 同时 cancel 任务 A 也能及时生效（不被长阻塞卡住；先 takeover 接管控制权）
+            taken = client_b.call({"action": "takeover", "task_id": task_a_id})
+            self.assertEqual(taken["task_id"], task_a_id, taken)
             started = time.monotonic()
             cancelled = client_b.call({"action": "cancel", "task_id": task_a_id})
             elapsed_cancel = time.monotonic() - started

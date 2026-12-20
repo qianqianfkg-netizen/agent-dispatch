@@ -269,13 +269,30 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
             self.assertEqual(second["status"], "blocked_needs_decision", second)
             self.assertEqual(second["decision"]["reason"], "repo_locked")
             self.assertEqual(len(self.fake_starts()), 1, "写入锁被占用时第二个任务不得启动执行器")
+            second_id = second["task_id"]
             cancelled = client.call({"action": "cancel", "task_id": first["task_id"]})
             self.assertEqual(cancelled["status"], "cancelled", cancelled)
             self.assertEqual(self.lock_files(), [], "确认执行器停止后才释放写入锁")
             self.assert_process_dead(pid)
             snap = client.call({"action": "reply", "task_id": first["task_id"], "answer": "B 方案"})
             self.assertEqual(snap["status"], "cancelled", snap)
-            self.assertEqual(len(self.fake_starts()), 1)
+            # T1 取消释放锁后，排队的 T2 必须自动 FIFO 出队启动（同一时间仍只有一个写入者）
+            deadline = time.time() + 15
+            second_now: dict = {}
+            while time.time() < deadline:
+                try:
+                    second_now = json.loads((self.state_dir / f"{second_id}.json").read_text(encoding="utf-8"))
+                except Exception:
+                    second_now = {}
+                if second_now.get("status") == "waiting_question":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(second_now.get("status"), "waiting_question", second_now)
+            self.assertEqual(len(self.fake_starts()), 2, "T2 应在 T1 释放锁后自动出队启动")
+            running_second = client.call({"action": "get", "task_id": second_id})
+            self.assertEqual(running_second["status"], "waiting_question", running_second)
+            client.call({"action": "cancel", "task_id": second_id})
+            self.assertEqual(self.lock_files(), [])
         finally:
             client.close()
 
@@ -510,6 +527,8 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
             self.assertEqual(snap["status"], "waiting_question", snap)
             pid = self.last_fake_pid()
             self.assertEqual(len(self.lock_files()), 1)
+            taken = client_b.call({"action": "takeover", "task_id": snap["task_id"]})
+            self.assertEqual(taken["task_id"], snap["task_id"], taken)
             cancelled = client_b.call({"action": "cancel", "task_id": snap["task_id"]})
             self.assertEqual(cancelled["status"], "cancelled", cancelled)
             self.assert_process_dead(pid)
@@ -727,6 +746,7 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         # 新 MCP 进程/调度器恢复隔离副本与基线后继续
         client2 = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client2.call({"action": "takeover", "task_id": tid})
             snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
             snap = self.wait_until(client2, tid, timeout=15)
             self.assertEqual(snap["status"], "completed", snap)
@@ -748,6 +768,7 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         shutil.rmtree(workroot / "workspace")
         client2 = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client2.call({"action": "takeover", "task_id": tid})
             snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
             snap = self.wait_until(client2, tid, timeout=15)
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
@@ -774,6 +795,7 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         (workroot / "staging.json").unlink()
         client2 = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client2.call({"action": "takeover", "task_id": tid})
             snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
             snap = self.wait_until(client2, tid, timeout=15)
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
@@ -796,6 +818,7 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         (workroot / "baseline_cache.json").unlink()
         client2 = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client2.call({"action": "takeover", "task_id": tid})
             snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
             snap = self.wait_until(client2, tid, timeout=15)
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
@@ -977,6 +1000,7 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         shutil.copytree(self.project, workdir)
         client2 = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client2.call({"action": "takeover", "task_id": tid})
             snap = client2.call({"action": "reply", "task_id": tid, "answer": allow_id})
             snap = self.wait_until(client2, tid, timeout=15)
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)

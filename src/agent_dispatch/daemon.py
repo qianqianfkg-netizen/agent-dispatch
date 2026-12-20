@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import signal
 import socket
 import stat
@@ -80,16 +81,21 @@ def config_fingerprint(config_path: str | None) -> str:
 
 
 def _dispatch_action(scheduler: Scheduler, action: str, args: dict) -> object:
+    controller = args.get("controller")
     if action == "dispatch":
         return scheduler.dispatch(args)
     if action == "wait":
         return scheduler.wait(str(args.get("task_id") or ""), float(args.get("timeout_sec") or 30))
     if action == "reply":
-        return scheduler.reply(str(args.get("task_id") or ""), str(args.get("answer") or ""))
+        return scheduler.reply(str(args.get("task_id") or ""), str(args.get("answer") or ""),
+                               controller=controller, takeover=bool(args.get("takeover")))
     if action == "get":
         return scheduler.get(str(args.get("task_id") or ""))
     if action == "cancel":
-        return scheduler.cancel(str(args.get("task_id") or ""))
+        return scheduler.cancel(str(args.get("task_id") or ""),
+                                controller=controller, takeover=bool(args.get("takeover")))
+    if action == "takeover":
+        return scheduler.takeover(str(args.get("task_id") or ""), controller=controller)
     raise ValueError(f"unknown action: {action}")
 
 
@@ -166,7 +172,9 @@ class DaemonServer:
                 return
             req = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
             action = str(req.get("action") or "")
-            args = req.get("args") if isinstance(req.get("args"), dict) else {}
+            args = dict(req.get("args") or {}) if isinstance(req.get("args"), dict) else {}
+            if action in ("dispatch", "reply", "cancel", "takeover") and not args.get("controller"):
+                args["controller"] = f"conn-{os.getpid()}-{secrets.token_hex(4)}"
             if action == "ping":
                 with self.active_lock:
                     host_count = self._prune_hosts_locked()

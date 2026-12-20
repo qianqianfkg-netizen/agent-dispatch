@@ -44,6 +44,7 @@ class RecoveryCases:
         (root / "workspace/src/app.py").unlink()
         client = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client.call({"action": "takeover", "task_id": snap["task_id"]})
             result = client.call({"action": "reply", "task_id": snap["task_id"], "answer": approval})
             self.assertEqual((result.get("decision") or {}).get("reason"), "isolation_recovery_failed")
             self.assertIn("a - b", (self.project / "src/app.py").read_text())
@@ -89,6 +90,7 @@ class RecoveryCases:
             copy.write_text("damaged")
         client = McpClient(self.env, self.state_dir, self.config_path)
         try:
+            client.call({"action": "takeover", "task_id": tid})
             result = client.call({"action": "reply", "task_id": tid, "answer": action})
             if damage == "new_scope":
                 self.assertEqual(result["decision"]["reason"], "scope_expansion_required")

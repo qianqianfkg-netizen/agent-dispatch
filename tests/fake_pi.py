@@ -186,6 +186,8 @@ for line in sys.stdin:
                 isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 返工]" in message):
             steps = scenario["p3_b1_steps"]
             step = steps[next_index("b1", len(steps))]
+            if step.get("sleep"):
+                time.sleep(float(step["sleep"]))
             emit_p3_files(step.get("write_files") or {}, step.get("symlinks") or {}, step.get("delete_files") or [], step.get("rename_files") or {})
             text = step.get("final_text", "已完成修复")
             out({"type": "message_end", "message": {
