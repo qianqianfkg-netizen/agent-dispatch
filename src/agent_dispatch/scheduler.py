@@ -7,6 +7,7 @@ inside this scheduler process (MCP server), one active RPC per task.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import secrets
@@ -56,6 +57,8 @@ class SchedulerConfig:
     default_model: str = "deepseek-v4.1-flash"
     bugfix_skill_path: str = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
     review_skill_path: str = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
+    approval_ttl_sec: float = 300.0
+    stall_after_sec: float = 300.0
     routes: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_ROUTES))
     paid_fallbacks: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PAID_FALLBACKS))
 
@@ -65,7 +68,7 @@ class SchedulerConfig:
         if config_path:
             data = json.loads(Path(config_path).read_text(encoding="utf-8"))
             for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model",
-                        "bugfix_skill_path", "review_skill_path"):
+                        "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec"):
                 if key in data and data[key] is not None:
                     setattr(cfg, key, data[key])
             if "routes" in data:
@@ -117,6 +120,7 @@ class PiRpc:
         except Exception:
             try:
                 self.proc.kill()
+                self.proc.wait(timeout=2)
             except Exception:
                 pass
         for stream in (self.proc.stdout, self.proc.stderr):
@@ -199,6 +203,10 @@ class Scheduler:
         )
         snap = {key: task.get(key) for key in fields if key in task}
         snap["task_id"] = task["id"]
+        snap["progress"] = self._progress_of(task)
+        for key in ("pending_approval", "approval_history", "failure_history"):
+            if key in task:
+                snap[key] = task[key]
         return snap
 
     # ------------------------------------------------------------------ probes
@@ -316,7 +324,16 @@ class Scheduler:
              if item.get(key) is not None}
             for item in skipped
         ]
-        return {"reason": reason, "locked": locked, "skipped": safe_skipped, "options": options}
+        decision: dict[str, Any] = {"reason": reason, "locked": locked, "skipped": safe_skipped, "options": options}
+        paid_ids = [str(opt.get("id")) for opt in options if str(opt.get("id", "")).startswith("authorize_paid:")]
+        if paid_ids:
+            approval = self._create_approval(
+                task, "authorize_paid", paid_ids, risk="可能产生付费渠道费用",
+                consequence_if_denied="不调用付费渠道，任务保持暂停")
+            decision["approval"] = {k: approval[k] for k in (
+                "approval_id", "task_id", "operation", "scope", "risk", "consequence_if_denied",
+                "created_at", "expires_at", "status")}
+        return decision
 
     # ------------------------------------------------------------------ Pi RPC run loop
     def _runtime_of(self, task: dict[str, Any]) -> dict[str, Any]:
@@ -324,7 +341,139 @@ class Scheduler:
             "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
             "model_mismatch": None, "process_exited": False,
             "session_expected": None, "session_mismatch": None,
+            "last_event_at": None, "process_started_at": None, "active_tools": {}, "pending_tools": {},
+            "retrying": False, "abort_for_repeat": False,
         })
+
+    def _current_change_fingerprint(self, task: dict[str, Any]) -> str:
+        return ""
+
+    def _lock_path_for(self, project: str) -> Path:
+        digest = hashlib.sha256(str(Path(project).resolve()).encode("utf-8")).hexdigest()[:16]
+        lock_dir = self.cfg.state_dir / "locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        return lock_dir / f"{digest}.lock"
+
+    def _acquire_write_lock(self, task: dict[str, Any]) -> str | None:
+        path = self._lock_path_for(task["project"])
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, json.dumps({"task_id": task["id"], "project": task["project"], "at": _now()},
+                                    ensure_ascii=False).encode("utf-8"))
+            os.close(fd)
+            task["write_lock"] = str(path)
+            return None
+        except FileExistsError:
+            try:
+                holder = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                holder = {}
+            if holder.get("task_id") == task["id"]:
+                task["write_lock"] = str(path)
+                return None
+            return f"仓库写入锁已被任务 {holder.get('task_id', '未知')} 持有"
+        except Exception as exc:
+            return f"无法获取仓库写入锁: {exc}"
+
+    def _release_write_lock(self, task: dict[str, Any]) -> None:
+        path = task.get("write_lock")
+        if not path:
+            return
+        try:
+            p = Path(path)
+            if p.exists():
+                try:
+                    holder = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    holder = {}
+                if holder.get("task_id") in (None, task["id"]):
+                    p.unlink()
+        except Exception:
+            pass
+        task.pop("write_lock", None)
+
+    def _create_approval(self, task: dict[str, Any], operation: str, scope: Any, risk: str,
+                         consequence_if_denied: str, ttl_sec: float | None = None) -> dict[str, Any]:
+        now = time.time()
+        ttl = self.cfg.approval_ttl_sec if ttl_sec is None else ttl_sec
+        expires = now + max(0.05, float(ttl))
+        approval = {
+            "approval_id": "apr-" + secrets.token_hex(5), "task_id": task["id"],
+            "operation": operation, "scope": scope, "risk": risk,
+            "consequence_if_denied": consequence_if_denied,
+            "created_at": _now(), "expires_at": expires, "status": "pending",
+        }
+        task["pending_approval"] = approval
+        task.setdefault("approval_history", []).append(dict(approval))
+        return approval
+
+    def _resolve_approval(self, task: dict[str, Any], status: str, note: str | None = None) -> None:
+        approval = task.get("pending_approval")
+        if approval is None:
+            return
+        history = task.get("approval_history") or []
+        for item in history:
+            if item.get("approval_id") == approval.get("approval_id"):
+                item.update({"status": status, "resolved_at": _now()})
+                if note:
+                    item["note"] = note
+                break
+        task["pending_approval"] = None
+
+    def _validate_approval(self, task: dict[str, Any], operation: str, now: float | None = None) -> str | None:
+        if task.get("status") == "cancelled":
+            self._resolve_approval(task, "revoked", "任务已取消")
+            return "任务已取消，迟到的批准无效"
+        approval = task.get("pending_approval")
+        if approval is None:
+            return "没有待处理的审批请求"
+        if approval.get("operation") != operation:
+            return "批准的操作与请求不匹配"
+        if approval.get("status") != "pending":
+            return "审批请求已失效"
+        now = time.time() if now is None else now
+        if now >= float(approval.get("expires_at") or 0):
+            self._resolve_approval(task, "expired", "超过有效期")
+            return "批准已过期，请重新发起请求"
+        return None
+
+    def _progress_of(self, task: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        rt = self._runtime.get(task["id"], {})
+        status = task.get("status")
+        created = task.get("created_at") or now
+        waited = round(max(0.0, now - float(created)), 2)
+        last_event = rt.get("last_event_at") or rt.get("process_started_at") or created
+        quiet = round(max(0.0, now - float(last_event)), 2)
+        base = {"status": status, "waited_sec": waited, "quiet_sec": quiet}
+        if status in ("completed", "failed", "cancelled"):
+            return {**base, "classification": status, "can_continue": False, "should_stop": False,
+                    "last_activity": "任务已结束"}
+        if status == "waiting_question":
+            return {**base, "classification": "waiting_user", "can_continue": True, "should_stop": False,
+                    "last_activity": "等待用户回答 Pi 的提问"}
+        if status == "blocked_needs_decision":
+            return {**base, "classification": "waiting_user", "can_continue": True, "should_stop": False,
+                    "last_activity": "等待 A 决策或审批"}
+        if status == "running":
+            active = rt.get("active_tools") or {}
+            if active:
+                names = sorted({str(v.get("toolName")) for v in active.values() if v.get("toolName")})
+                return {**base, "classification": "long_tool", "can_continue": True, "should_stop": False,
+                        "active_tools": names, "last_activity": "工具运行中: " + ",".join(names)}
+            if rt.get("retrying"):
+                return {**base, "classification": "model_retry", "can_continue": True, "should_stop": False,
+                        "last_activity": "模型请求重试中"}
+            if quiet >= float(self.cfg.stall_after_sec):
+                rpc = self._rpcs.get(task["id"])
+                alive = rpc is not None and rpc.proc.poll() is None
+                return {**base, "classification": "stalled" if alive else "disconnected",
+                        "can_continue": bool(alive), "should_stop": True,
+                        "last_activity": f"已静默 {quiet}s，无新事件/工具输出"}
+            return {**base, "classification": "waiting_model", "can_continue": True, "should_stop": False,
+                    "last_activity": "等待模型响应或事件"}
+        return {**base, "classification": status or "unknown", "can_continue": False, "should_stop": False,
+                "last_activity": "状态未知"}
 
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
         pass
@@ -393,6 +542,14 @@ class Scheduler:
                 self._save(task)
                 return
             args.extend(["--session", expected_session])
+        lock_error = self._acquire_write_lock(task)
+        if lock_error is not None:
+            task["status"] = "blocked_needs_decision"
+            task["current_step"] = "blocked_needs_decision"
+            task["decision"] = {"reason": "repo_locked", "detail": lock_error, "locked": False, "skipped": [],
+                                "options": [{"id": "stop_task", "label": "停止并交 A 处理"}]}
+            self._save(task)
+            return
         task["current_provider"] = provider
         task["current_model"] = exact_model
         task["current_step"] = "running"
@@ -401,16 +558,20 @@ class Scheduler:
         task["error"] = None
         rpc = PiRpc(args, str(Path(task["project"])))
         self._rpcs[task["id"]] = rpc
+        started_at = time.time()
         self._runtime[task["id"]] = {
             "cursor": 0, "settled": False, "aborted": False, "last_error": None, "final_text": "",
             "model_mismatch": None, "process_exited": False,
             "session_expected": expected_session, "session_mismatch": None,
+            "last_event_at": started_at, "process_started_at": started_at,
+            "active_tools": {}, "pending_tools": {}, "retrying": False, "abort_for_repeat": False,
         }
         rpc.send({"id": "state", "type": "get_state"})
         sid, session_error = self._wait_for_pi_session(task, rpc, self._runtime[task["id"]])
         if session_error is not None:
             rpc.close()
             self._rpcs.pop(task["id"], None)
+            self._release_write_lock(task)
             task["status"] = "failed"
             task["current_step"] = "failed"
             task["error"] = session_error
@@ -427,11 +588,14 @@ class Scheduler:
             return
         rt = self._runtime_of(task)
         records, rt["cursor"] = rpc.snapshot(rt["cursor"])
+        if records:
+            rt["last_event_at"] = time.time()
         changed = False
         for rec in records:
             rtype = rec.get("type")
             if rtype == "extension_ui_request" and rec.get("method") in ("select", "input", "confirm", "editor"):
                 task["question"] = {k: rec.get(k) for k in ("id", "method", "title", "message", "options")}
+                task["question_at"] = _now()
                 task["status"] = "waiting_question"
                 task["current_step"] = "waiting_question"
                 changed = True
@@ -469,22 +633,81 @@ class Scheduler:
                     if msg.get("stopReason") == "error":
                         rt["last_error"] = msg.get("errorMessage") or "assistant error"
                     changed = True
+            elif rtype == "tool_execution_start":
+                tool_id = str(rec.get("toolCallId") or "")
+                info = {"toolName": rec.get("toolName"), "args": rec.get("args"), "started_at": _now()}
+                rt.setdefault("active_tools", {})[tool_id] = info
+                rt.setdefault("pending_tools", {})[tool_id] = info
+                changed = True
             elif rtype == "tool_execution_end":
-                obj = {
-                    "tool": rec.get("toolName"), "tool_call_id": rec.get("toolCallId"),
-                    "is_error": bool(rec.get("isError")), "at": _now(),
-                }
-                task["last_successful_operation"] = obj
+                tool_id = str(rec.get("toolCallId") or "")
+                info = (rt.get("pending_tools") or {}).pop(tool_id, None) or {}
+                (rt.get("active_tools") or {}).pop(tool_id, None)
+                is_error = bool(rec.get("isError"))
+                if not is_error:
+                    task["last_successful_operation"] = {
+                        "tool": rec.get("toolName"), "tool_call_id": rec.get("toolCallId"),
+                        "is_error": False, "at": _now(),
+                    }
+                else:
+                    self._note_tool_failure(task, rt, rec, info)
+                changed = True
+            elif rtype == "auto_retry_start":
+                rt["retrying"] = True
+                changed = True
+            elif rtype == "auto_retry_end":
+                rt["retrying"] = False
                 changed = True
             elif rtype == "agent_settled":
                 rt["settled"] = True
                 rt["aborted"] = bool(rec.get("aborted"))
+                rt["retrying"] = False
                 changed = True
         if rpc.proc.poll() is not None and not rt["settled"]:
             rt["process_exited"] = True
             changed = True
         if changed:
             self._save(task)
+
+    def _note_tool_failure(self, task: dict[str, Any], rt: dict[str, Any], rec: dict[str, Any],
+                           info: dict[str, Any]) -> None:
+        tool_name = rec.get("toolName") or info.get("toolName")
+        args = info.get("args")
+        result = rec.get("result")
+        try:
+            error_text = json.dumps(result, ensure_ascii=False)
+        except Exception:
+            error_text = str(result)
+        error_excerpt = error_text[:300]
+        args_summary = json.dumps(args, ensure_ascii=False)[:200] if args is not None else ""
+        changes_fp = self._current_change_fingerprint(task)
+        signature = hashlib.sha256(json.dumps({
+            "tool": tool_name, "args": args, "error": error_excerpt, "changes_fp": changes_fp,
+        }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        history = task.setdefault("failure_history", [])
+        attempt = sum(1 for item in history if item.get("signature") == signature) + 1
+        history.append({
+            "signature": signature, "tool": tool_name, "args_summary": args_summary,
+            "error": error_excerpt[:200], "changes_fp": changes_fp, "attempt": attempt, "at": _now(),
+        })
+        if len(history) > 50:
+            task["failure_history"] = history[-50:]
+        if attempt >= 2 and task.get("status") not in ("completed", "failed", "cancelled", "blocked_needs_decision"):
+            attempts = [{"tool": item.get("tool"), "args": item.get("args_summary"), "error": item.get("error"),
+                         "changes_fp": item.get("changes_fp"), "attempt": item.get("attempt")}
+                        for item in history if item.get("signature") == signature]
+            task["status"] = "blocked_needs_decision"
+            task["current_step"] = "blocked_needs_decision"
+            task["decision"] = {
+                "reason": "repeated_failure_no_progress",
+                "detail": f"同一命令与错误连续 {attempt} 轮且代码变化指纹未变（{changes_fp or '无'}），已暂停",
+                "attempts": attempts,
+                "suggestion": "请检查剩余问题：调整假设、缩小范围或人工处理",
+                "locked": False, "skipped": [],
+                "options": [{"id": "stop_task", "label": "停止并交 A 处理",
+                             "description": "暂停自动流程，由 A 判断下一步。"}],
+            }
+            rt["abort_for_repeat"] = True
 
     def _failure_kind_of(self, task: dict[str, Any]) -> str | None:
         rt = self._runtime_of(task)
@@ -512,6 +735,7 @@ class Scheduler:
         old_rpc = self._rpcs.pop(task["id"], None)
         if old_rpc is not None:
             old_rpc.close()
+        self._release_write_lock(task)
         if kind == "cancelled":
             task["status"] = "cancelled"
             task["current_step"] = "cancelled"
@@ -582,9 +806,15 @@ class Scheduler:
         """Pump until terminal/question/blocked or needs wait."""
         for _ in range(20):
             self._pump(task)
+            rt = self._runtime_of(task)
+            if rt.get("abort_for_repeat"):
+                rpc = self._rpcs.pop(task["id"], None)
+                if rpc is not None:
+                    rpc.close()
+                self._release_write_lock(task)
+                return
             if task["status"] in ("waiting_question", "blocked_needs_decision", "cancelled", "failed", "completed"):
                 return
-            rt = self._runtime_of(task)
             if not rt["settled"] and not rt["process_exited"]:
                 return
             kind = self._failure_kind_of(task)
@@ -592,6 +822,7 @@ class Scheduler:
                 done_rpc = self._rpcs.pop(task["id"], None)
                 if done_rpc is not None:
                     done_rpc.close()
+                self._release_write_lock(task)
                 if self._handle_success(task, rt):
                     return
                 # 只有 settled、未中止、有非空最终回复且实际模型校验通过才算完成
@@ -705,9 +936,15 @@ class Scheduler:
             self._save(task)
             return self._snapshot(task)
         if answer.startswith("authorize_paid:") and answer in ids:
+            approval_error = self._validate_approval(task, "authorize_paid")
+            if approval_error is not None:
+                task["decision"] = {**decision, "reply_error": approval_error}
+                self._save(task)
+                return self._snapshot(task)
             parts = answer.split(":", 2)
             if len(parts) == 3:
                 provider, model = parts[1], parts[2]
+                self._resolve_approval(task, "approved")
                 task["model"] = model
                 task["locked_provider"] = provider
                 task["provider_order"] = [provider]
@@ -768,6 +1005,7 @@ class Scheduler:
         if task.get("status") in ("completed", "failed", "cancelled"):
             return self._snapshot(task)
         if task.get("status") == "blocked_needs_decision":
+            self._resolve_approval(task, "revoked", "任务已取消")
             task["status"] = "cancelled"
             task["current_step"] = "cancelled"
             self._save(task)
@@ -783,6 +1021,15 @@ class Scheduler:
                 time.sleep(0.1)
             self._rpcs.pop(task_id, None)
             rpc.close()
+            # 确认执行器进程已停止后再释放写入锁
+            if rpc.proc.poll() is None:
+                try:
+                    rpc.proc.kill()
+                    rpc.proc.wait(timeout=2)
+                except Exception:
+                    pass
+        self._release_write_lock(task)
+        self._resolve_approval(task, "revoked", "任务已取消")
         task["status"] = "cancelled"
         task["current_step"] = "cancelled"
         task["question"] = None

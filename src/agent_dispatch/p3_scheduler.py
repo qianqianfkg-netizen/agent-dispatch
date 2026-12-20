@@ -123,6 +123,16 @@ class P3Scheduler(Scheduler):
             if not any(item.get("role") == "b1" for item in task.get("skills_loaded", [])):
                 task.setdefault("skills_loaded", []).append({"role": "b1", "skill": "oil-bug-fix", **skill})
 
+    def _current_change_fingerprint(self, task: dict[str, Any]) -> str:
+        try:
+            baseline = task.get("baseline")
+            if not baseline:
+                return ""
+            project = Path(task["project"])
+            return h.changes_fingerprint(h.git_delta(baseline, h.git_snapshot(project), project))
+        except Exception:
+            return ""
+
     def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
         if not task.get("p3_enabled") or task.get("p3_finalized"):
             return False
@@ -518,6 +528,16 @@ class P3Scheduler(Scheduler):
         decision = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
         if extra:
             decision.update(extra)
+        if reason == "scope_expansion_required":
+            scope = task.get("out_of_scope") or (extra or {}).get("out_of_scope") or []
+            approval = self._create_approval(
+                task, "expand_scope", scope,
+                risk="批准后允许修改允许范围外的文件并继续快验与独立审查",
+                consequence_if_denied="保持暂停，不执行快验/审查，也不修改范围外文件",
+            )
+            decision["approval"] = {k: approval[k] for k in (
+                "approval_id", "task_id", "operation", "scope", "risk", "consequence_if_denied",
+                "created_at", "expires_at", "status")}
         task["decision"] = decision
         self._save(task)
 
@@ -531,6 +551,7 @@ class P3Scheduler(Scheduler):
                 self._save(task)
                 return self._snapshot(task)
             if answer == "stop_task":
+                self._resolve_approval(task, "denied", "A 选择停止任务")
                 task["status"] = "cancelled"
                 task["current_step"] = "cancelled"
                 task["decision"] = {**decision, "reply": "stop_task"}
@@ -548,6 +569,12 @@ class P3Scheduler(Scheduler):
                 self._after_b1(task)
                 return self._snapshot(task)
             if answer == "allow_scope_expansion":
+                approval_error = self._validate_approval(task, "expand_scope")
+                if approval_error is not None:
+                    task["decision"] = {**decision, "reply_error": approval_error}
+                    self._save(task)
+                    return self._snapshot(task)
+                self._resolve_approval(task, "approved")
                 extra = list(task.get("scope_approved_files") or [])
                 for p in decision.get("out_of_scope") or task.get("out_of_scope") or []:
                     if isinstance(p, str) and p not in extra:

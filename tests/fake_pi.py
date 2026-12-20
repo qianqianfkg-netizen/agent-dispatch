@@ -62,6 +62,7 @@ else:
 state_file = state_dir / f"{sid}.json"
 state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"write_done": False}
 provider_cfg = (scenario.get("providers") or {}).get(provider) or {}
+pending_question = None
 counters_file = state_dir / "p3_counters.json"
 
 def next_index(name, length):
@@ -123,6 +124,15 @@ for line in sys.stdin:
     except Exception:
         continue
     ctype = cmd.get("type")
+    if ctype == "extension_ui_response" and pending_question is not None:
+        info = pending_question
+        pending_question = None
+        value = cmd.get("value", cmd.get("confirmed", ""))
+        out({"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": f"ANSWER:{value}"}],
+            "provider": info["provider"], "model": info["model"], "stopReason": "stop"}})
+        out({"type": "agent_settled", "aborted": False})
+        continue
     if ctype == "get_state":
         out({"type": "response", "id": cmd.get("id"), "command": "get_state", "success": True,
              "data": {"sessionId": sid}})
@@ -162,6 +172,52 @@ for line in sys.stdin:
                 "provider": provider, "model": model, "stopReason": "stop"}})
             out({"type": "agent_settled", "aborted": False})
             continue
+        behavior = provider_cfg.get("behavior", "success")
+        if behavior == "ask_question":
+            out({"type": "extension_ui_request", "id": "q-fake-1", "method": "select",
+                 "title": "产品选择", "options": ["A 方案 — 推荐", "B 方案"]})
+            pending_question = {"provider": provider, "model": model, "sid": sid}
+            continue
+        if behavior == "long_tool":
+            out({"type": "tool_execution_start", "toolCallId": "lt1", "toolName": "bash",
+                 "args": {"command": provider_cfg.get("command", "sleep")}})
+            time.sleep(float(provider_cfg.get("duration", 1.0)))
+            out({"type": "tool_execution_end", "toolCallId": "lt1", "toolName": "bash",
+                 "result": {"content": [{"type": "text", "text": "done"}]}, "isError": False})
+            text = provider_cfg.get("final_text") or scenario.get("final_text") or "LONG_DONE"
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
+        if behavior == "model_retry":
+            out({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
+                 "delayMs": 500, "errorMessage": "529 overloaded"})
+            time.sleep(float(provider_cfg.get("duration", 1.0)))
+            out({"type": "auto_retry_end", "success": True, "attempt": 1})
+            text = provider_cfg.get("final_text") or scenario.get("final_text") or "RETRY_DONE"
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
+        if behavior == "hang_silent":
+            time.sleep(float(provider_cfg.get("duration", 1.0)))
+            text = provider_cfg.get("final_text") or scenario.get("final_text") or "SILENT_DONE"
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
+        if behavior == "repeat_failing_tool":
+            for i in range(2):
+                out({"type": "tool_execution_start", "toolCallId": f"rf{i}", "toolName": "bash",
+                     "args": {"command": "pytest -q"}})
+                out({"type": "tool_execution_end", "toolCallId": f"rf{i}", "toolName": "bash",
+                     "result": {"content": [{"type": "text", "text": "AssertionError: same failure"}]},
+                     "isError": True})
+            time.sleep(0.4)
+            continue
         wf = provider_cfg.get("write_file") or scenario.get("write_file")
         if wf and not state.get("write_done"):
             path = Path(wf)
@@ -193,6 +249,7 @@ for line in sys.stdin:
                 "provider": provider, "model": model, "stopReason": "stop"}})
             out({"type": "agent_settled", "aborted": False})
     elif ctype == "abort":
+        pending_question = None
         out({"type": "response", "id": cmd.get("id"), "command": "abort", "success": True})
         out({"type": "message_end", "message": {
             "role": "assistant", "content": [], "provider": provider, "model": model,
