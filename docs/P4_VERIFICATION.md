@@ -1,6 +1,6 @@
 # P4 报告：提问、审批与卡住反馈
 
-日期：2026-12-20 · 状态：**P4 调度器实现与离线反向验收通过**（未调用真实模型、未改宿主权限/沙箱；Agent Island 通知集成未验证）
+日期：2026-12-20 · 状态：**P4 复审整改完成，待独立复审**（未调用真实模型、未改宿主权限/沙箱；Agent Island 通知集成未验证）
 
 ## 一、交付内容
 
@@ -8,12 +8,23 @@
 - **执行审批**：高风险操作生成绑定 `approval_id/task_id/operation/scope/risk/consequence_if_denied/created_at/expires_at/status` 的待审批记录（范围扩大 `expand_scope`、付费渠道 `authorize_paid`）；未获批准不得执行；拒绝、过期或任务取消后保持安全状态，迟到批准无效；过期返回 `批准已过期`。
 - **长时间无进展**：`snapshot.progress` 区分 `waiting_user`（等待提问/决策）、`long_tool`（工具运行中，安静长测试不误杀不重启）、`model_retry`（模型自动重试）、`stalled`（进程存活但静默超 `stall_after_sec`，建议停止）、`disconnected`（进程不存在）；给出已等待/静默秒数、活动工具、`can_continue/should_stop` 与最后活动说明。
 - **重复相同失败**：记录工具失败历史（工具、参数摘要、错误摘要、当时变更内容指纹、尝试次数）；同一命令+错误+代码变更指纹连续两轮不变即暂停 `repeated_failure_no_progress`，返回已试办法/剩余问题/建议并中止执行器；代码有变化则指纹不同，不误判同假设。
-- **仓库写入锁**：按项目路径哈希维护排他写入锁（状态目录 `locks/`），执行器运行时持有；同项目第二个任务暂停 `repo_locked` 不启动执行器；取消时先发送中止并确认执行器进程已停止，再释放写入锁。
+- **仓库写入锁**：按 Git 仓库根目录（无仓库时按项目目录）哈希维护排他写入锁（状态目录 `locks/`），执行器运行时持有；同仓库根目录与子目录共用同一把锁，第二个任务暂停 `repo_locked` 不启动执行器；取消（含跨 MCP 进程取消）先发送中止并确认原执行器进程已停止，再释放写入锁；无法确认停止时保留锁并暂停，绝不释放。
 - **切换/返工记录**：`switch_trail`、`review_history`、`rework_history` 保留本地记录，A 默认只在结果/简报查看汇总。
 
-## 二、验收测试
+## 二、复审整改（2026-12-20）
 
-命令：`python3.12 tests/test_p4_scheduler.py` → **7/7 通过**；回归：`test_p2_scheduler.py` 4/4、`test_p3_evidence.py` 8/8、`test_p3_scheduler.py` 33/33 全通过。
+针对 P4 复审退回的异常场景，已完成以下整改并补齐自动化测试：
+
+1. **审批不可复用**：`expand_scope` 选项 ID 改为 `allow_scope_expansion:<approval_id>`，`authorize_paid` 改为 `authorize_paid:<provider>:<model>:<approval_id>`；校验必须精确匹配当前 `pending_approval.approval_id`，旧轮次/旧任务/过期/取消后的审批编号均被拒绝；创建新审批时旧待审批标记为 `superseded`。
+2. **写入锁不可提前释放**：任务持久化 `executor_pid`；释放锁前检查进程存活（含僵尸态判断）；跨进程 `cancel` 向原执行器进程组发 `SIGTERM` 并在确认进程已退出后才删锁；无法确认停止则保留锁并返回 `executor_stop_unconfirmed`；锁键取 `git rev-parse --show-toplevel`，同一仓库根目录/子目录共享一把锁。
+3. **提问期间执行器失联不丢回答、不自动完成**：执行器在 `waiting_question` 期间退出时转为 `blocked_needs_decision`（原因 `question_executor_lost`），保留原 `question`；A 的回复记录到 `question_answer` 与 `decision.answer`，不自动切换 Provider、不启动新执行器、不产生 `final_brief`；只有 A 明确 `stop_task` 才取消。
+4. **越界写入前拦截**：执行器 B1 在状态目录 `work/<task>/workspace` 的隔离副本中运行（macOS 再用 `sandbox-exec` 限制可写路径仅为该副本、会话/临时/测试目录，真实项目不可写）；B1 完成后先校验范围与敏感路径，越界或敏感改动未获批准前不写回真实项目；批准后才同步落入真实项目并进入快验/审查，拒绝/停止后真实项目保持原样。
+5. **重复失败与自动暂停**：失败次数按“连续同一签名”计数（中间换工具或成功后重置，A→B→A 不算连续两次）；调度器新增后台监视线程，无需 A 调用 `wait/get` 即可自动识别连续失败、停止执行器、暂停并释放锁。
+6. **停止选项可用**：`repo_locked`、`repeated_failure_no_progress` 等暂停/阻塞决策的 `stop_task` 统一走停止流程，确认执行器停止后释放锁并置为 `cancelled`。
+
+## 三、验收测试
+
+命令：`python3.12 tests/test_p4_scheduler.py` → **16/16 通过**；回归：`test_p2_scheduler.py` 4/4、`test_p3_evidence.py` 8/8、`test_p3_scheduler.py` 33/33 全通过。
 
 | 用例 | 断言要点 |
 |---|---|
@@ -24,8 +35,17 @@
 | `test_model_retry_and_stalled_progress_classification` | 模型重试期间 `progress=model_retry`；静默无事件期间 `progress=stalled` 且 `should_stop=true`，随后仍可恢复完成 |
 | `test_repeated_same_tool_failure_without_changes_pauses` | 持续输出但同一工具/参数/错误/内容指纹连续两轮失败 → 暂停 `repeated_failure_no_progress`，记录两次尝试、已停止执行器并释放写入锁 |
 | `test_cancel_stops_executor_before_releasing_write_lock_and_blocks_second_writer` | 任务一问等待期间持有写入锁；同项目第二任务 `repo_locked` 不启动；取消后确认执行器进程已死再移除锁；迟到回复无效 |
+| `test_old_scope_approval_id_cannot_authorize_next_round` | 同一任务第二轮越界生成新审批编号；重放第一轮选项 ID 被拒（旧审批/编号不匹配），不启动新执行器、不写回越界文件；使用新编号批准后才完成 |
+| `test_old_paid_approval_id_cannot_authorize_new_task` | 新任务的付费审批拒绝旧任务审批编号，未授权前零付费渠道调用；使用新编号后才调用 |
+| `test_out_of_scope_writes_blocked_before_approval_and_stop_option_works` | 越界改动暂停时真实项目允许范围内外文件均未被修改；`stop_task` 取消后仍保持原样并释放锁 |
+| `test_executor_lost_during_question_preserves_answer_and_never_completes` | 提问后执行器崩溃，后台自动转 `question_executor_lost`；回复 `B 方案` 记录保留，不切换 Provider、不自动完成，可 `stop_task` 取消 |
+| `test_alternating_failures_do_not_count_as_consecutive` | A→B→A 交替失败不计连续两次，全部 `attempt=1`，任务正常完成 |
+| `test_delayed_repeated_failure_auto_pauses_without_polling_and_stop_option_works` | 不调用 `wait/get`，延迟出现的第二次同失败由后台自动暂停/终止进程/释放锁，`stop_task` 可用 |
+| `test_cross_process_cancel_stops_executor_before_releasing_lock` | 另一 MCP 进程取消任务，先确认原执行器进程死亡再释放锁；之后新任务可正常取得锁并启动 |
+| `test_git_root_and_subdir_share_same_write_lock_and_repo_locked_stop_option_works` | Git 仓库根目录与子目录共用写入锁；`repo_locked` 的 `stop_task` 可用 |
+| `test_release_write_lock_refuses_live_executor_pid` | 执行器 PID 仍存活时 `_release_write_lock` 返回 False 且锁文件保留 |
 
-## 三、边界与未验证项
+## 四、边界与未验证项
 
 - **Agent Island 本地通知**：本阶段未安装/调用 Agent Island 通知接口；当前仅提供本机持久化的任务/待答/审批状态与 `progress` 查询，离线时需 A 重连后查询（P5/上线阶段再接本地通知）。通知中不得放源码/密钥/原始日志。
 - **Pi 内建工具审批拦截**：P4 审批仅覆盖调度器自身的受控高风险动作（扩大允许范围、付费渠道）；Pi/其扩展自身是否有可拦截的审批机制仍需按 PLAN 后续实测，缺少可靠拦截时继续只允许受限只读/写操作（B2 仅 read/grep/find/ls）。

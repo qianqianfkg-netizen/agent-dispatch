@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -79,9 +80,10 @@ class SchedulerConfig:
 
 
 class PiRpc:
-    def __init__(self, args: list[str], cwd: str):
+    def __init__(self, args: list[str], cwd: str, env: dict[str, str] | None = None):
         self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     start_new_session=True, env=env)
         self.records: list[dict[str, Any]] = []
         self.lock = threading.Lock()
         threading.Thread(target=self._reader, daemon=True).start()
@@ -112,14 +114,20 @@ class PiRpc:
         with self.lock:
             return list(self.records[start:]), len(self.records)
 
-    def close(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
-            self.proc.wait(timeout=5)
+            self.proc.wait(timeout=timeout)
         except Exception:
             try:
-                self.proc.kill()
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            try:
                 self.proc.wait(timeout=2)
             except Exception:
                 pass
@@ -140,7 +148,7 @@ def _compose_prompt(task: dict[str, Any]) -> str:
     acc_lines = "\n".join(f"- {item}" for item in acceptance) if isinstance(acceptance, list) else f"- {acceptance}"
     return (
         f"[Agent Dispatch 任务] 任务号: {task['id']}\n"
-        f"项目目录: {task.get('project')}\n"
+        f"项目目录: {task.get('executor_workdir') or task.get('project')}\n"
         f"用户原话: {task.get('user_request')}\n"
         f"验收标准:\n{acc_lines or '- 完成用户要求'}\n"
         f"任务类型: {task.get('task_type') or 'general'}\n"
@@ -173,6 +181,10 @@ class Scheduler:
         self._rpcs: dict[str, PiRpc] = {}
         self._runtime: dict[str, dict[str, Any]] = {}
         self._catalog_cache: dict[str, tuple[float, set[tuple[str, str]]]] = {}
+        self._watch_lock = threading.RLock()
+        self._watch_stop = threading.Event()
+        self._watcher = threading.Thread(target=self._watch_loop, daemon=True)
+        self._watcher.start()
 
     # ------------------------------------------------------------------ storage
     def _task_path(self, task_id: str) -> Path:
@@ -181,7 +193,7 @@ class Scheduler:
     def _save(self, task: dict[str, Any]) -> None:
         task["updated_at"] = _now()
         path = self._task_path(task["id"])
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
 
@@ -199,6 +211,7 @@ class Scheduler:
             "id", "status", "project", "model", "executor", "current_provider", "current_model",
             "actual_provider", "actual_model", "session_id", "result", "error", "question",
             "decision", "switch_trail", "last_successful_operation", "current_step",
+            "question_answer", "last_question_answer",
             "acceptance", "user_request", "task_type", "allowed_scope", "created_at", "updated_at",
         )
         snap = {key: task.get(key) for key in fields if key in task}
@@ -310,26 +323,34 @@ class Scheduler:
             "choices": sorted(self.cfg.routes.keys()),
             "description": "换一个已有授权的模型重新派发。",
         })
+        paid_entries: list[tuple[str, str]] = []
         if not locked:
             for provider, exact_model in self.cfg.paid_fallbacks.get(task["model"], []):
                 rows = self._catalog(exact_model)
                 if (provider, exact_model) in rows:
-                    options.append({
-                        "id": f"authorize_paid:{provider}:{exact_model}", "label": "授权付费切换",
-                        "provider": provider, "model": exact_model,
-                        "description": "需你明确授权后才使用该付费渠道；未经授权不会调用。",
-                    })
+                    paid_entries.append((provider, exact_model))
+        approval = None
+        if paid_entries:
+            approval = self._create_approval(
+                task, "authorize_paid",
+                [f"{provider}:{exact_model}" for provider, exact_model in paid_entries],
+                risk="可能产生付费渠道费用",
+                consequence_if_denied="不调用付费渠道，任务保持暂停",
+            )
+            for provider, exact_model in paid_entries:
+                options.append({
+                    "id": f"authorize_paid:{provider}:{exact_model}:{approval['approval_id']}",
+                    "label": "授权付费切换", "provider": provider, "model": exact_model,
+                    "approval_id": approval["approval_id"],
+                    "description": "需你明确授权后才使用该付费渠道；未经授权不会调用。",
+                })
         safe_skipped = [
             {key: item.get(key) for key in ("provider", "reason", "earliestRetryAtMs", "reasons", "tryableAccounts", "totalAccounts")
              if item.get(key) is not None}
             for item in skipped
         ]
         decision: dict[str, Any] = {"reason": reason, "locked": locked, "skipped": safe_skipped, "options": options}
-        paid_ids = [str(opt.get("id")) for opt in options if str(opt.get("id", "")).startswith("authorize_paid:")]
-        if paid_ids:
-            approval = self._create_approval(
-                task, "authorize_paid", paid_ids, risk="可能产生付费渠道费用",
-                consequence_if_denied="不调用付费渠道，任务保持暂停")
+        if approval is not None:
             decision["approval"] = {k: approval[k] for k in (
                 "approval_id", "task_id", "operation", "scope", "risk", "consequence_if_denied",
                 "created_at", "expires_at", "status")}
@@ -348,18 +369,68 @@ class Scheduler:
     def _current_change_fingerprint(self, task: dict[str, Any]) -> str:
         return ""
 
+    def _lock_root_for(self, project: str) -> str:
+        try:
+            proc = subprocess.run(["git", "-C", str(project), "rev-parse", "--show-toplevel"],
+                                  capture_output=True, text=True, timeout=10)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return str(Path(proc.stdout.strip()).resolve())
+        except Exception:
+            pass
+        return str(Path(project).resolve())
+
     def _lock_path_for(self, project: str) -> Path:
-        digest = hashlib.sha256(str(Path(project).resolve()).encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(self._lock_root_for(project).encode("utf-8")).hexdigest()[:16]
         lock_dir = self.cfg.state_dir / "locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
         return lock_dir / f"{digest}.lock"
+
+    def _update_lock_file(self, task: dict[str, Any]) -> None:
+        path = task.get("write_lock")
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps({
+                "task_id": task["id"], "project": task["project"],
+                "lock_root": self._lock_root_for(task["project"]),
+                "executor_pid": task.get("executor_pid"), "at": _now(),
+            }, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _pid_alive(self, pid: Any) -> bool:
+        try:
+            pid_int = int(pid)
+        except Exception:
+            return False
+        if pid_int <= 0:
+            return False
+        try:
+            os.kill(pid_int, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except Exception:
+            return False
+        try:
+            stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid_int)],
+                                  capture_output=True, text=True, timeout=5).stdout.strip()
+            if not stat or stat.startswith("Z"):
+                return False
+        except Exception:
+            pass
+        return True
 
     def _acquire_write_lock(self, task: dict[str, Any]) -> str | None:
         path = self._lock_path_for(task["project"])
         try:
             fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.write(fd, json.dumps({"task_id": task["id"], "project": task["project"], "at": _now()},
-                                    ensure_ascii=False).encode("utf-8"))
+            os.write(fd, json.dumps({
+                "task_id": task["id"], "project": task["project"],
+                "lock_root": self._lock_root_for(task["project"]),
+                "executor_pid": task.get("executor_pid"), "at": _now(),
+            }, ensure_ascii=False).encode("utf-8"))
             os.close(fd)
             task["write_lock"] = str(path)
             return None
@@ -375,10 +446,14 @@ class Scheduler:
         except Exception as exc:
             return f"无法获取仓库写入锁: {exc}"
 
-    def _release_write_lock(self, task: dict[str, Any]) -> None:
+    def _release_write_lock(self, task: dict[str, Any]) -> bool:
         path = task.get("write_lock")
         if not path:
-            return
+            return True
+        pid = task.get("executor_pid")
+        if pid and self._pid_alive(pid):
+            # 无法确认原执行器已停止时禁止释放写入锁
+            return False
         try:
             p = Path(path)
             if p.exists():
@@ -389,11 +464,47 @@ class Scheduler:
                 if holder.get("task_id") in (None, task["id"]):
                     p.unlink()
         except Exception:
-            pass
+            return False
         task.pop("write_lock", None)
+        task.pop("executor_pid", None)
+        return True
+
+    def _stop_external_executor(self, task: dict[str, Any]) -> bool:
+        pid = task.get("executor_pid")
+        if not pid:
+            return True
+        if not self._pid_alive(pid):
+            return True
+        try:
+            os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except Exception:
+                pass
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if not self._pid_alive(pid):
+                return True
+            time.sleep(0.05)
+        try:
+            os.killpg(os.getpgid(int(pid)), signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except Exception:
+                pass
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if not self._pid_alive(pid):
+                return True
+            time.sleep(0.05)
+        return not self._pid_alive(pid)
 
     def _create_approval(self, task: dict[str, Any], operation: str, scope: Any, risk: str,
                          consequence_if_denied: str, ttl_sec: float | None = None) -> dict[str, Any]:
+        if task.get("pending_approval") is not None:
+            self._resolve_approval(task, "superseded", "新的审批请求已创建")
         now = time.time()
         ttl = self.cfg.approval_ttl_sec if ttl_sec is None else ttl_sec
         expires = now + max(0.05, float(ttl))
@@ -420,13 +531,16 @@ class Scheduler:
                 break
         task["pending_approval"] = None
 
-    def _validate_approval(self, task: dict[str, Any], operation: str, now: float | None = None) -> str | None:
+    def _validate_approval(self, task: dict[str, Any], operation: str, approval_id: str | None = None,
+                           now: float | None = None) -> str | None:
         if task.get("status") == "cancelled":
             self._resolve_approval(task, "revoked", "任务已取消")
             return "任务已取消，迟到的批准无效"
         approval = task.get("pending_approval")
         if approval is None:
             return "没有待处理的审批请求"
+        if approval_id is not None and approval.get("approval_id") != approval_id:
+            return "审批编号不匹配或已失效，旧审批不能授权新操作"
         if approval.get("operation") != operation:
             return "批准的操作与请求不匹配"
         if approval.get("status") != "pending":
@@ -493,6 +607,12 @@ class Scheduler:
     def _pre_start_skill_check(self, task: dict[str, Any]) -> str | None:
         return None
 
+    def _wrap_pi_command(self, task: dict[str, Any], args: list[str]) -> list[str]:
+        return args
+
+    def _pi_env(self, task: dict[str, Any]) -> dict[str, str] | None:
+        return None
+
     def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
         return False
 
@@ -522,6 +642,10 @@ class Scheduler:
         return None, "会话身份校验失败：等待 get_state 响应超时，未发送任务"
 
     def _start_pi(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
+        with self._watch_lock:
+            self._start_pi_locked(task, provider, exact_model, prompt, resume)
+
+    def _start_pi_locked(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
         skill_error = self._pre_start_skill_check(task)
         if skill_error is not None:
             task["status"] = "failed"
@@ -556,7 +680,11 @@ class Scheduler:
         task["status"] = "running"
         task["question"] = None
         task["error"] = None
-        rpc = PiRpc(args, str(Path(task["project"])))
+        workdir = task.get("executor_workdir") or task["project"]
+        argv = self._wrap_pi_command(task, args)
+        rpc = PiRpc(argv, str(Path(workdir)), env=self._pi_env(task))
+        task["executor_pid"] = rpc.proc.pid
+        self._update_lock_file(task)
         self._rpcs[task["id"]] = rpc
         started_at = time.time()
         self._runtime[task["id"]] = {
@@ -572,6 +700,7 @@ class Scheduler:
             rpc.close()
             self._rpcs.pop(task["id"], None)
             self._release_write_lock(task)
+            task.pop("executor_pid", None)
             task["status"] = "failed"
             task["current_step"] = "failed"
             task["error"] = session_error
@@ -649,6 +778,8 @@ class Scheduler:
                         "tool": rec.get("toolName"), "tool_call_id": rec.get("toolCallId"),
                         "is_error": False, "at": _now(),
                     }
+                    rt["failure_streak"] = 0
+                    rt["last_failure_sig"] = None
                 else:
                     self._note_tool_failure(task, rt, rec, info)
                 changed = True
@@ -665,6 +796,22 @@ class Scheduler:
                 changed = True
         if rpc.proc.poll() is not None and not rt["settled"]:
             rt["process_exited"] = True
+            rt["retrying"] = False
+            changed = True
+        if task.get("status") == "waiting_question" and (rt.get("process_exited") or rpc.proc.poll() is not None):
+            question = task.get("question")
+            task["question"] = question
+            task["status"] = "blocked_needs_decision"
+            task["current_step"] = "blocked_needs_decision"
+            task["decision"] = {
+                "reason": "question_executor_lost",
+                "detail": "执行器在等待回答期间失联；已保留问题与回答，不会自动切换 Provider 或报告完成",
+                "question": question,
+                "answer": None,
+                "locked": False, "skipped": [],
+                "options": [{"id": "stop_task", "label": "停止并交 A 处理"}],
+            }
+            rt["cleanup_executor"] = True
             changed = True
         if changed:
             self._save(task)
@@ -685,7 +832,12 @@ class Scheduler:
             "tool": tool_name, "args": args, "error": error_excerpt, "changes_fp": changes_fp,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
         history = task.setdefault("failure_history", [])
-        attempt = sum(1 for item in history if item.get("signature") == signature) + 1
+        if rt.get("last_failure_sig") == signature and int(rt.get("failure_streak") or 0) >= 1:
+            attempt = int(rt.get("failure_streak") or 0) + 1
+        else:
+            attempt = 1
+        rt["last_failure_sig"] = signature
+        rt["failure_streak"] = attempt
         history.append({
             "signature": signature, "tool": tool_name, "args_summary": args_summary,
             "error": error_excerpt[:200], "changes_fp": changes_fp, "attempt": attempt, "at": _now(),
@@ -695,7 +847,7 @@ class Scheduler:
         if attempt >= 2 and task.get("status") not in ("completed", "failed", "cancelled", "blocked_needs_decision"):
             attempts = [{"tool": item.get("tool"), "args": item.get("args_summary"), "error": item.get("error"),
                          "changes_fp": item.get("changes_fp"), "attempt": item.get("attempt")}
-                        for item in history if item.get("signature") == signature]
+                        for item in history[-attempt:]]
             task["status"] = "blocked_needs_decision"
             task["current_step"] = "blocked_needs_decision"
             task["decision"] = {
@@ -735,7 +887,17 @@ class Scheduler:
         old_rpc = self._rpcs.pop(task["id"], None)
         if old_rpc is not None:
             old_rpc.close()
-        self._release_write_lock(task)
+        if not self._release_write_lock(task):
+            task["status"] = "blocked_needs_decision"
+            task["current_step"] = "blocked_needs_decision"
+            task["decision"] = {
+                "reason": "executor_stop_unconfirmed",
+                "detail": "无法确认旧执行器已停止，写入锁保持不释放；禁止启动新执行器",
+                "locked": False, "skipped": [],
+                "options": [{"id": "stop_task", "label": "停止并交 A 处理"}],
+            }
+            self._save(task)
+            return
         if kind == "cancelled":
             task["status"] = "cancelled"
             task["current_step"] = "cancelled"
@@ -802,16 +964,47 @@ class Scheduler:
         task["error"] = None
         self._save(task)
 
+    def _watch_loop(self) -> None:
+        while not self._watch_stop.wait(0.15):
+            try:
+                with self._watch_lock:
+                    for task_id in list(self._rpcs):
+                        task = self._load(task_id)
+                        if task is None:
+                            continue
+                        try:
+                            self._pump(task)
+                        except Exception:
+                            continue
+                        rt = self._runtime.get(task_id) or {}
+                        terminal = task.get("status") in ("cancelled", "failed", "completed")
+                        if rt.get("abort_for_repeat") or rt.get("cleanup_executor") or terminal:
+                            rpc = self._rpcs.pop(task_id, None)
+                            if rpc is not None:
+                                rpc.close(timeout=0.5)
+                            self._release_write_lock(task)
+                            rt["abort_for_repeat"] = False
+                            rt["cleanup_executor"] = False
+                            self._save(task)
+            except Exception:
+                continue
+
     def _drive(self, task: dict[str, Any]) -> None:
         """Pump until terminal/question/blocked or needs wait."""
+        with self._watch_lock:
+            self._drive_locked(task)
+
+    def _drive_locked(self, task: dict[str, Any]) -> None:
         for _ in range(20):
             self._pump(task)
             rt = self._runtime_of(task)
-            if rt.get("abort_for_repeat"):
+            if rt.get("abort_for_repeat") or rt.get("cleanup_executor"):
                 rpc = self._rpcs.pop(task["id"], None)
                 if rpc is not None:
-                    rpc.close()
+                    rpc.close(timeout=0.5)
                 self._release_write_lock(task)
+                rt["abort_for_repeat"] = False
+                rt["cleanup_executor"] = False
                 return
             if task["status"] in ("waiting_question", "blocked_needs_decision", "cancelled", "failed", "completed"):
                 return
@@ -898,22 +1091,51 @@ class Scheduler:
                 return self._snapshot(task)
             time.sleep(0.2)
 
+    def _mark_question_executor_lost(self, task: dict[str, Any], answer: str | None = None) -> None:
+        question = task.get("question") or (task.get("decision") or {}).get("question")
+        task["question"] = question
+        if answer is not None:
+            task["question_answer"] = {"question": question, "answer": answer, "at": _now()}
+        decision = task.get("decision") if task.get("decision", {}).get("reason") == "question_executor_lost" else {}
+        task["decision"] = {
+            "reason": "question_executor_lost",
+            "detail": "执行器在等待回答期间失联；已保留问题与回答，不会自动切换 Provider 或报告完成",
+            "question": question,
+            "answer": answer if answer is not None else decision.get("answer"),
+            "options": [{"id": "stop_task", "label": "停止并交 A 处理"}],
+            "locked": False, "skipped": [],
+        }
+        task["status"] = "blocked_needs_decision"
+        task["current_step"] = "blocked_needs_decision"
+        self._save(task)
+
     def reply(self, task_id: str, answer: str) -> dict[str, Any]:
         task = self._load(task_id)
         if task is None:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
         if task["status"] == "waiting_question" and task.get("question"):
             rpc = self._rpcs.get(task_id)
-            if rpc is not None:
-                qid = task["question"]["id"]
-                method = task["question"].get("method")
-                if method == "confirm":
-                    payload = {"type": "extension_ui_response", "id": qid,
-                               "confirmed": str(answer).lower() in ("true", "yes", "1", "ok")}
-                else:
-                    payload = {"type": "extension_ui_response", "id": qid, "value": answer}
-                rpc.send(payload)
+            rt = self._runtime_of(task)
+            alive = (rpc is not None and rpc.proc.poll() is None
+                     and not rt.get("process_exited") and not rt.get("settled"))
+            if not alive:
+                self._mark_question_executor_lost(task, answer)
+                self._rpcs.pop(task_id, None)
+                if rpc is not None:
+                    rpc.close(timeout=0.5)
+                self._release_write_lock(task)
+                return self._snapshot(task)
+            qid = task["question"]["id"]
+            method = task["question"].get("method")
+            if method == "confirm":
+                payload = {"type": "extension_ui_response", "id": qid,
+                           "confirmed": str(answer).lower() in ("true", "yes", "1", "ok")}
+            else:
+                payload = {"type": "extension_ui_response", "id": qid, "value": answer}
+            rpc.send(payload)
+            answered_question = task.get("question")
             task["question"] = None
+            task["last_question_answer"] = {"question": answered_question, "answer": answer, "at": _now()}
             task["status"] = "running"
             task["current_step"] = "running"
             self._save(task)
@@ -927,6 +1149,12 @@ class Scheduler:
         decision = task.get("decision") or {}
         options = [opt for opt in decision.get("options", []) if isinstance(opt, dict)]
         ids = {opt.get("id") for opt in options}
+        if answer == "stop_task" and "stop_task" in ids:
+            self._stop_task(task, reason="cancelled", approval_status="denied")
+            return self._snapshot(task)
+        if decision.get("reason") == "question_executor_lost":
+            self._mark_question_executor_lost(task, answer)
+            return self._snapshot(task)
         if answer in ("wait_recovery",) and "wait_recovery" in ids:
             opt = next(opt for opt in options if opt.get("id") == "wait_recovery")
             decision["reply"] = "wait_recovery"
@@ -935,15 +1163,23 @@ class Scheduler:
             task["status"] = "blocked_needs_decision"
             self._save(task)
             return self._snapshot(task)
+        if answer.startswith("authorize_paid:") and answer not in ids:
+            parts = answer.split(":", 3)
+            if len(parts) == 4:
+                approval_error = self._validate_approval(task, "authorize_paid", parts[3])
+                if approval_error is not None:
+                    task["decision"] = {**decision, "reply_error": approval_error}
+                    self._save(task)
+                    return self._snapshot(task)
         if answer.startswith("authorize_paid:") and answer in ids:
-            approval_error = self._validate_approval(task, "authorize_paid")
-            if approval_error is not None:
-                task["decision"] = {**decision, "reply_error": approval_error}
-                self._save(task)
-                return self._snapshot(task)
-            parts = answer.split(":", 2)
-            if len(parts) == 3:
-                provider, model = parts[1], parts[2]
+            parts = answer.split(":", 3)
+            if len(parts) == 4:
+                provider, model, approval_id = parts[1], parts[2], parts[3]
+                approval_error = self._validate_approval(task, "authorize_paid", approval_id)
+                if approval_error is not None:
+                    task["decision"] = {**decision, "reply_error": approval_error}
+                    self._save(task)
+                    return self._snapshot(task)
                 self._resolve_approval(task, "approved")
                 task["model"] = model
                 task["locked_provider"] = provider
@@ -998,19 +1234,9 @@ class Scheduler:
         self._drive(task)
         return self._snapshot(task)
 
-    def cancel(self, task_id: str) -> dict[str, Any]:
-        task = self._load(task_id)
-        if task is None:
-            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
-        if task.get("status") in ("completed", "failed", "cancelled"):
-            return self._snapshot(task)
-        if task.get("status") == "blocked_needs_decision":
-            self._resolve_approval(task, "revoked", "任务已取消")
-            task["status"] = "cancelled"
-            task["current_step"] = "cancelled"
-            self._save(task)
-            return self._snapshot(task)
-        rpc = self._rpcs.get(task_id)
+    def _stop_task(self, task: dict[str, Any], reason: str = "cancelled", approval_status: str = "revoked") -> bool:
+        rpc = self._rpcs.pop(task["id"], None)
+        stopped = True
         if rpc is not None:
             rpc.send({"id": "abort", "type": "abort"})
             deadline = time.time() + 10
@@ -1018,20 +1244,38 @@ class Scheduler:
                 self._pump(task)
                 if self._runtime_of(task)["settled"] or self._runtime_of(task)["process_exited"]:
                     break
+                if rpc.proc.poll() is not None:
+                    break
                 time.sleep(0.1)
-            self._rpcs.pop(task_id, None)
-            rpc.close()
-            # 确认执行器进程已停止后再释放写入锁
+            rpc.close(timeout=0.5)
             if rpc.proc.poll() is None:
                 try:
                     rpc.proc.kill()
                     rpc.proc.wait(timeout=2)
                 except Exception:
                     pass
+            if self._pid_alive(task.get("executor_pid")):
+                stopped = self._stop_external_executor(task)
+        elif task.get("executor_pid") and self._pid_alive(task.get("executor_pid")):
+            stopped = self._stop_external_executor(task)
+        if not stopped:
+            task["cancel_requested"] = True
+            task["error"] = "无法确认执行器已停止，写入锁保持不释放"
+            self._save(task)
+            return False
         self._release_write_lock(task)
-        self._resolve_approval(task, "revoked", "任务已取消")
-        task["status"] = "cancelled"
-        task["current_step"] = "cancelled"
+        self._resolve_approval(task, approval_status, "任务已取消" if reason == "cancelled" else "任务已停止")
+        task["status"] = reason
+        task["current_step"] = reason
         task["question"] = None
         self._save(task)
+        return True
+
+    def cancel(self, task_id: str) -> dict[str, Any]:
+        task = self._load(task_id)
+        if task is None:
+            return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
+        if task.get("status") in ("completed", "failed", "cancelled"):
+            return self._snapshot(task)
+        self._stop_task(task, reason="cancelled", approval_status="revoked")
         return self._snapshot(task)

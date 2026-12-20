@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -32,10 +35,14 @@ class P3Scheduler(Scheduler):
     def __init__(self, config: SchedulerConfig):
         super().__init__(config)
         self._baselines: dict[str, dict[str, bytes]] = {}
+        self._staging: dict[str, dict[str, Any]] = {}
 
     def _save(self, task: dict[str, Any]) -> None:
         if task["status"] in ("failed", "cancelled", "completed"):
             self._baselines.pop(task["id"], None)
+            staging = self._staging.pop(task["id"], None)
+            if staging:
+                shutil.rmtree(Path(staging["workdir"]).parent, ignore_errors=True)
         super()._save(task)
 
     def _needs_bugfix_skill(self, task: dict[str, Any]) -> bool:
@@ -62,6 +69,26 @@ class P3Scheduler(Scheduler):
         task["continue_rework_used"] = False
         task["rework_history"] = []
 
+    def _ensure_workspace(self, task: dict[str, Any]) -> None:
+        project = Path(task["project"])
+        if "baseline" not in task:
+            baseline = h.git_snapshot(project)
+            task["baseline"] = baseline
+            self._baselines[task["id"]] = evidence.capture_baseline(project, baseline, task["allowed_scope"])
+        if task.get("executor_workdir") and task["id"] in self._staging:
+            return
+        workroot = self.cfg.state_dir / "work" / task["id"]
+        workdir = workroot / "workspace"
+        if workroot.exists():
+            shutil.rmtree(workroot, ignore_errors=True)
+        workroot.mkdir(parents=True, exist_ok=True)
+        h._copy_isolated(project, workdir)
+        staging_baseline = h.git_snapshot(workdir)
+        task["executor_workdir"] = str(workdir)
+        self._staging[task["id"]] = {
+            "workdir": str(workdir), "baseline": staging_baseline, "touched": set(),
+        }
+
     def _preflight(self, task: dict[str, Any]) -> None:
         if not evidence.scope_patterns(task["allowed_scope"]):
             self._pause(task, "invalid_scope", "允许范围无法明确解析，请用相对路径数组重新派活")
@@ -78,6 +105,8 @@ class P3Scheduler(Scheduler):
             task["status"] = "failed"
             task["current_step"] = "failed"
             task["error"] = "oil-code-review Skill 缺失或不可读，禁止执行"
+            return
+        self._ensure_workspace(task)
 
     def _initial_prompt(self, task: dict[str, Any]) -> str:
         prompt = super()._initial_prompt(task)
@@ -101,12 +130,48 @@ class P3Scheduler(Scheduler):
         task["review_skill"] = review
         if not (review.get("exists") and review.get("readable") and review.get("sha256")):
             return "oil-code-review Skill 缺失或不可读，禁止启动执行器"
-        if "baseline" not in task:
-            project = Path(task["project"])
-            baseline = h.git_snapshot(project)
-            task["baseline"] = baseline
-            self._baselines[task["id"]] = evidence.capture_baseline(project, baseline, task["allowed_scope"])
+        self._ensure_workspace(task)
         return None
+
+    def _wrap_pi_command(self, task: dict[str, Any], args: list[str]) -> list[str]:
+        if sys.platform != "darwin":
+            return args
+        sb = shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if Path("/usr/bin/sandbox-exec").exists() else None)
+        if not sb:
+            return args
+        st = self._staging.get(task["id"])
+        if not st:
+            return args
+        workdir = Path(st["workdir"]).resolve()
+        allowed = {str(workdir), str(workdir.parent / "tmp")}
+        if self.cfg.session_dir:
+            allowed.add(str(Path(self.cfg.session_dir).resolve()))
+        allowed.add(str((self.cfg.state_dir / "fake").resolve()))
+        pi_agent = Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent"))
+        allowed.add(str(pi_agent.resolve()))
+        for extra in ("/tmp", "/private/tmp"):
+            if Path(extra).exists():
+                allowed.add(str(Path(extra).resolve()))
+        rules = []
+        for path in sorted(allowed):
+            real = path.replace("\\", "/").replace('"', '\\"')
+            rules.append(f'(allow file-write* (subpath "{real}"))')
+        for dev in ("/dev/null", "/dev/zero", "/dev/tty"):
+            rules.append(f'(allow file-write* (literal "{dev}"))')
+        profile = "(version 1)(allow default)(deny file-write*)" + "".join(rules)
+        return [sb, "-p", profile, *args]
+
+    def _pi_env(self, task: dict[str, Any]) -> dict[str, str] | None:
+        st = self._staging.get(task["id"])
+        if not st:
+            return None
+        env = os.environ.copy()
+        tmp = Path(st["workdir"]).parent / "tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(tmp)
+        env["TMP"] = str(tmp)
+        env["TEMP"] = str(tmp)
+        return env
 
     def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
         if self._needs_bugfix_skill(task):
@@ -149,24 +214,89 @@ class P3Scheduler(Scheduler):
                 snap[key] = task[key]
         return snap
 
+    def _sync_staging_to_project(self, task: dict[str, Any], staging: dict[str, Any], touched: set[str]) -> None:
+        workdir = Path(staging["workdir"]).resolve()
+        project = Path(task["project"]).resolve()
+        for rel in sorted(touched):
+            if not evidence.safe_rel(rel):
+                continue
+            src = workdir / rel
+            dst = project / rel
+            if src.is_symlink():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+                try:
+                    os.symlink(os.readlink(src), dst)
+                except Exception:
+                    pass
+                continue
+            if src.exists() and src.is_file() and src.resolve().is_relative_to(workdir):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_symlink():
+                    dst.unlink()
+                dst.write_bytes(src.read_bytes())
+            else:
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+
     # ------------------------------------------------------------------ P3 stages
     def _after_b1(self, task: dict[str, Any]) -> None:
         project = Path(task["project"])
         baseline = task.get("baseline") or h.git_snapshot(project)
+        staging = self._staging.get(task["id"])
+        task["b1_result"] = task.get("result") or task.get("b1_result")
+
+        def record_rework(delta: dict[str, Any]) -> None:
+            if task.get("p3_stage") == "reworking" and task.get("rework_history"):
+                entry = task["rework_history"][-1]
+                if entry.get("status") == "started":
+                    entry.update({
+                        "status": "b1_completed",
+                        "completed_at": _now(),
+                        "changes_after": h.changes_fingerprint(delta),
+                        "changes_after_summary": h.changes_summary(delta),
+                        "b1_result": task.get("b1_result"),
+                    })
+
+        if staging:
+            workdir = Path(staging["workdir"])
+            staged_current = h.git_snapshot(workdir)
+            staged_changes = h.git_delta(staging["baseline"], staged_current, workdir)
+            changed_paths = set(staged_changes["files"])
+            approved = task.get("scope_approved_files") or []
+            # 越界/敏感文件在同步回真实项目之前拦截：未批准前真实项目零改动
+            out_of_scope = sorted(p for p in changed_paths
+                                  if not evidence.scope_allows(task.get("allowed_scope"), p, approved))
+            if out_of_scope:
+                task["changes"] = staged_changes
+                task["out_of_scope"] = out_of_scope
+                record_rework(staged_changes)
+                task["p3_stage"] = "reviewing"
+                task["status"] = "reviewing"
+                task["current_step"] = "reviewing"
+                self._save(task)
+                self._pause(task, "scope_expansion_required",
+                            f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
+                return
+            sensitive = sorted(p for p in changed_paths if evidence.sensitive_path(p))
+            if sensitive:
+                task["changes"] = staged_changes
+                record_rework(staged_changes)
+                task["p3_stage"] = "reviewing"
+                task["status"] = "reviewing"
+                task["current_step"] = "reviewing"
+                self._save(task)
+                self._pause(task, "evidence_unavailable", "改动包含敏感文件，已暂停快验和审查")
+                return
+            touched = set(staging.get("touched") or set()) | changed_paths
+            self._sync_staging_to_project(task, staging, touched)
+            staging["touched"] = touched
+
         current = h.git_snapshot(project)
         changes = h.git_delta(baseline, current, project)
         task["changes"] = changes
-        task["b1_result"] = task.get("result") or task.get("b1_result")
-        if task.get("p3_stage") == "reworking" and task.get("rework_history"):
-            entry = task["rework_history"][-1]
-            if entry.get("status") == "started":
-                entry.update({
-                    "status": "b1_completed",
-                    "completed_at": _now(),
-                    "changes_after": h.changes_fingerprint(changes),
-                    "changes_after_summary": h.changes_summary(changes),
-                    "b1_result": task.get("b1_result"),
-                })
+        record_rework(changes)
         task["p3_stage"] = "reviewing"
         task["status"] = "reviewing"
         task["current_step"] = "reviewing"
@@ -521,13 +651,7 @@ class P3Scheduler(Scheduler):
             options.append({"id": "retry_review", "label": "重新独立审查", "description": "重新开启全新只读 B2 会话复审。"})
         if reason == "review_no_progress" and not task.get("continue_rework_used"):
             options.append({"id": "continue_rework", "label": "继续让 B1 返工", "description": "仅允许额外一轮返工与复审。"})
-        if reason == "scope_expansion_required":
-            options.append({"id": "allow_scope_expansion", "label": "允许扩大允许范围",
-                            "description": "批准本次越界文件并继续验证与审查。"})
-        options.append({"id": "stop_task", "label": "停止并交 A 处理", "description": "暂停自动流程，由 A 判断下一步。"})
-        decision = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
-        if extra:
-            decision.update(extra)
+        approval = None
         if reason == "scope_expansion_required":
             scope = task.get("out_of_scope") or (extra or {}).get("out_of_scope") or []
             approval = self._create_approval(
@@ -535,6 +659,14 @@ class P3Scheduler(Scheduler):
                 risk="批准后允许修改允许范围外的文件并继续快验与独立审查",
                 consequence_if_denied="保持暂停，不执行快验/审查，也不修改范围外文件",
             )
+            options.append({"id": f"allow_scope_expansion:{approval['approval_id']}",
+                            "label": "允许扩大允许范围", "approval_id": approval["approval_id"],
+                            "description": "批准本次越界文件并继续验证与审查。"})
+        options.append({"id": "stop_task", "label": "停止并交 A 处理", "description": "暂停自动流程，由 A 判断下一步。"})
+        decision = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
+        if extra:
+            decision.update(extra)
+        if approval is not None:
             decision["approval"] = {k: approval[k] for k in (
                 "approval_id", "task_id", "operation", "scope", "risk", "consequence_if_denied",
                 "created_at", "expires_at", "status")}
@@ -547,13 +679,17 @@ class P3Scheduler(Scheduler):
         ids = {opt.get("id") for opt in options}
         if task.get("p3_enabled") and decision.get("reason") in PAUSE_REASONS:
             if answer not in ids:
+                if answer.startswith("allow_scope_expansion:"):
+                    approval_error = self._validate_approval(task, "expand_scope", answer.split(":", 1)[1])
+                    if approval_error is not None:
+                        task["decision"] = {**decision, "reply_error": approval_error}
+                        self._save(task)
+                        return self._snapshot(task)
                 task["decision"] = {**decision, "reply_error": "无效的选择（仅允许已提供的选项）"}
                 self._save(task)
                 return self._snapshot(task)
             if answer == "stop_task":
-                self._resolve_approval(task, "denied", "A 选择停止任务")
-                task["status"] = "cancelled"
-                task["current_step"] = "cancelled"
+                self._stop_task(task, reason="cancelled", approval_status="denied")
                 task["decision"] = {**decision, "reply": "stop_task"}
                 self._save(task)
                 return self._snapshot(task)
@@ -568,8 +704,9 @@ class P3Scheduler(Scheduler):
                 self._save(task)
                 self._after_b1(task)
                 return self._snapshot(task)
-            if answer == "allow_scope_expansion":
-                approval_error = self._validate_approval(task, "expand_scope")
+            if answer.startswith("allow_scope_expansion:"):
+                approval_id = answer.split(":", 1)[1]
+                approval_error = self._validate_approval(task, "expand_scope", approval_id)
                 if approval_error is not None:
                     task["decision"] = {**decision, "reply_error": approval_error}
                     self._save(task)

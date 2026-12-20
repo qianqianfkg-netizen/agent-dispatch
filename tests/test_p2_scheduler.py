@@ -85,8 +85,10 @@ class P2TestBase(unittest.TestCase):
         self.sessions_dir = self.tmp / "sessions"
         self.hub_data = self.tmp / "hub-data"
         self.hub_agent = self.tmp / "hub-agent"
-        self.fake_state = self.tmp / "fake-state"
-        self.fake_log = self.tmp / "fake-pi.log"
+        self.fake_dir = self.state_dir / "fake"
+        self.fake_dir.mkdir(parents=True, exist_ok=True)
+        self.fake_state = self.fake_dir / "fake-state"
+        self.fake_log = self.fake_dir / "fake-pi.log"
         self.fake_scenario = self.tmp / "fake-scenario.json"
         self.fake_catalog = self.tmp / "fake-catalog.json"
         self.pi_wrapper = self.tmp / "pi-wrapper.sh"
@@ -166,7 +168,7 @@ class P2SchedulerTests(P2TestBase):
     def test_first_provider_pool_unavailable_second_succeeds_single_dispatch(self) -> None:
         self.seed_hub("global_unavailable")
         self.set_scenario({
-            "write_file": str(self.project / "write-target.txt"),
+            "write_file": "write-target.txt",
             "providers": {"workbuddy": {"behavior": "success", "final_text": "任务完成 P2"}},
             "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
         })
@@ -201,7 +203,7 @@ class P2SchedulerTests(P2TestBase):
     def test_runtime_switch_keeps_session_model_and_writes_once(self) -> None:
         self.seed_hub("both_available")
         self.set_scenario({
-            "write_file": str(self.project / "write-target.txt"),
+            "write_file": "write-target.txt",
             "providers": {
                 "workbuddy-global": {"behavior": "write_then_fail"},
                 "workbuddy": {"behavior": "success", "final_text": "续接完成"},
@@ -274,14 +276,17 @@ class P2SchedulerTests(P2TestBase):
             option_ids = {opt["id"] for opt in decision["options"]}
             self.assertIn("wait_recovery", option_ids)
             self.assertIn("change_model", option_ids)
-            self.assertIn("authorize_paid:deepseek:deepseek-flash", option_ids)
+            paid_opt = next(opt for opt in decision["options"]
+                            if opt["id"].startswith("authorize_paid:deepseek:deepseek-flash:"))
+            self.assertIn(paid_opt["id"], option_ids)
+            self.assertTrue(paid_opt.get("approval_id"))
             skipped_providers = {item["provider"]: item["reason"] for item in decision["skipped"]}
             self.assertEqual(skipped_providers.get("workbuddy-global"), "pool_unavailable")
             self.assertEqual(skipped_providers.get("workbuddy"), "pool_unavailable")
             self.assertTrue(any(isinstance(opt.get("earliestRetryAtMs"), (int, float)) for opt in decision["options"]))
             # 只有 A 明确选择授权付费后，才允许调用付费渠道
             snap = client.call({"action": "reply", "task_id": snap["task_id"],
-                                "answer": "authorize_paid:deepseek:deepseek-flash"})
+                                "answer": paid_opt["id"]})
             snap = self.wait_until(client, snap["task_id"])
             self.assertEqual(snap["status"], "completed", snap)
             self.assertEqual(snap["current_provider"], "deepseek")
@@ -308,7 +313,7 @@ class P2SchedulerTests(P2TestBase):
             self.assertEqual(self.fake_starts(), [], "锁定 Provider 不可用时不能自动换到其他 Provider")
             option_ids = {opt["id"] for opt in snap["decision"]["options"]}
             self.assertIn("wait_recovery", option_ids)
-            self.assertNotIn("authorize_paid:deepseek:deepseek-flash", option_ids)
+            self.assertFalse([oid for oid in option_ids if str(oid).startswith("authorize_paid:")])
         finally:
             client.close()
 

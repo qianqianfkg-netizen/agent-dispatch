@@ -178,6 +178,38 @@ for line in sys.stdin:
                  "title": "产品选择", "options": ["A 方案 — 推荐", "B 方案"]})
             pending_question = {"provider": provider, "model": model, "sid": sid}
             continue
+        if behavior == "ask_then_exit":
+            out({"type": "extension_ui_request", "id": "q-fake-lost", "method": "select",
+                 "title": "产品选择", "options": ["A 方案 — 推荐", "B 方案"]})
+            time.sleep(float(provider_cfg.get("exit_delay", 0.15)))
+            sys.exit(0)
+        if behavior == "alternating_fail":
+            for i, (tool, cmd) in enumerate((("bash", "cmd-a"), ("read", "file-b"), ("bash", "cmd-a"))):
+                out({"type": "tool_execution_start", "toolCallId": f"af{i}", "toolName": tool,
+                     "args": {"command": cmd}})
+                out({"type": "tool_execution_end", "toolCallId": f"af{i}", "toolName": tool,
+                     "result": {"content": [{"type": "text", "text": f"same-ish error {tool}"}]},
+                     "isError": True})
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "ALTERNATING_OK"}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
+        if behavior == "delayed_repeat_fail":
+            for i in range(2):
+                if i:
+                    time.sleep(float(provider_cfg.get("delay", 0.2)))
+                out({"type": "tool_execution_start", "toolCallId": f"dr{i}", "toolName": "bash",
+                     "args": {"command": "pytest -q"}})
+                out({"type": "tool_execution_end", "toolCallId": f"dr{i}", "toolName": "bash",
+                     "result": {"content": [{"type": "text", "text": "AssertionError: same failure"}]},
+                     "isError": True})
+            time.sleep(float(provider_cfg.get("duration", 6.0)))
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "SHOULD_NOT_COMPLETE"}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
         if behavior == "long_tool":
             out({"type": "tool_execution_start", "toolCallId": "lt1", "toolName": "bash",
                  "args": {"command": provider_cfg.get("command", "sleep")}})

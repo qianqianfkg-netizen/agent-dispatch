@@ -564,7 +564,9 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(got["status"], "blocked_needs_decision")
             self.assertIn("无效的选择", got["decision"].get("reply_error", ""))
             # A 批准扩大范围后继续并完成
-            snap = client.call({"action": "reply", "task_id": snap["task_id"], "answer": "allow_scope_expansion"})
+            allow_id = next(opt["id"] for opt in snap["decision"]["options"]
+                            if opt["id"].startswith("allow_scope_expansion:"))
+            snap = client.call({"action": "reply", "task_id": snap["task_id"], "answer": allow_id})
             snap = self.wait_until(client, snap["task_id"], timeout=15)
             self.assertEqual(snap["status"], "completed", snap)
             self.assertEqual(snap["review_verdict"], "PASS")
@@ -918,7 +920,7 @@ class P3SchedulerTests(P2TestBase):
 
     def test_skill_rechecked_before_each_executor_start(self) -> None:
         # B1 返工前 bugfix skill 消失 → 不启动返工执行器
-        bug_copy = self.tmp / "bugfix-skill-copy.md"
+        bug_copy = self.fake_dir / "bugfix-skill-copy.md"
         bug_copy.write_bytes(Path(BUG_SKILL).read_bytes())
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         cfg["bugfix_skill_path"] = str(bug_copy)
@@ -943,7 +945,7 @@ class P3SchedulerTests(P2TestBase):
         finally:
             client.close()
         # B1 完成后 review skill 消失 → 不启动 B2 执行器
-        review_copy = self.tmp / "review-skill-copy.md"
+        review_copy = self.fake_dir / "review-skill-copy.md"
         review_copy.write_bytes(Path(REVIEW_SKILL).read_bytes())
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         cfg["bugfix_skill_path"] = BUG_SKILL
