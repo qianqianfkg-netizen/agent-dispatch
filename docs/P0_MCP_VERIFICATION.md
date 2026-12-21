@@ -67,6 +67,15 @@
 3. 用两个桌面端重新验证：派活、写入、续接读取、提问与回复、取消，五项全通过才正式完成权限收回。
 4. 任何一项失败：**停止收回并保留备份恢复原状，向用户报告原因**，不得默默跳过或再次扩大权限。
 
+### 执行结果（2026-12-21 已完成）
+
+- **备份路径**：`/tmp/adp5-rollback/backups/codex_config.toml.pre-revoke.bak`。
+- **实际改动**：已从 `~/.codex/config.toml` 移除 `[sandbox_workspace_write]`（`writable_roots` 与 `network_access = true`），保留 `[mcp_servers.agent_dispatch]` 及其他原有设置；ChatGPT 桌面端已完全重启生效。
+- **双桌面端五项复验（派活、写入、原会话续接读取、提问与回复、取消）全部通过**：
+  - **AGY**：`p2-48d65ace`（写入 `note.txt=RB-AGY-20261221` + 提问/回复「继续读取」+ 原会话 `01a29433-0f37-76c1-97f9-0a20fd7d50a1` 读回 `READBACK:RB-AGY-20261221` + 沙盒快验 exit 0）与 `p2-2c4688d2`（同仓排队后随 `p2-48d65ace` 取消自动 FIFO 出队进入 `waiting_question`，再 `cancel` 为 `cancelled`，`session_id=01a29439-b676-7036-bbc8-45441c296806`，无遗留写入）。
+  - **Codex**：`p2-2e393051`（写入 `note.txt=RB-CODEX-20261221` + 提问/回复「继续读取」+ 原会话 `01a29435-63c9-75a4-8e5b-d94ce282393f` 读回 `READBACK:RB-CODEX-20261221` + 沙盒快验 exit 0）与 `p2-1ddefa8e`（`waiting_question` 后 `cancel` 为 `cancelled`，`session_id=01a29437-8a3f-737c-a1d3-aceed1cb63c6`，无遗留写入）。
+  - 说明：两项写任务在独立审查阶段因 B2 严格只看仓库文件/验证输出、不豁免会话交互类验收条而未直接 `PASS`，属 B2 严格审查预期行为，五项链路动作及权限边界均已实测通过；`daemon.log` 为空，两隔离仓库均无 `cancel-check.txt`。证据见 `docs/p5/rollback-*.json`。
+
 ## 六、回滚与清理（V7 部分）
 
 - `~/.gemini/config/mcp_config.json` 已恢复为测试前内容（0 字节）；`~/.gemini/antigravity/mcp/agent_dispatch*` 工具声明目录已删除；AGY 测试用调度器服务器进程（24211 / 24773 / 24906）与 ChatGPT 桌面端拉起的服务器进程（25163）已终止。

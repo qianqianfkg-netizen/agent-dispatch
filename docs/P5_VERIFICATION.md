@@ -1,6 +1,6 @@
 # P5 验证：共享后台、跨宿主接管、写入排队与成本统计
 
-日期：2026-12-20 · 状态：**P5 实现完成，调度器/本地 MCP 层验证通过；桌面宿主真实跨宿主接管待实机验收（P5 暂不标通过）**
+日期：2026-12-20 · 状态：**P5 通过（自动化 19/19，合计 108/108；AGY 与 ChatGPT/Codex 双桌面端及真实跨宿主接管实机验收通过）**
 
 > 已按决定放弃全部 DSH 支持，执行器**仅支持 Pi**。传入非 Pi 执行器（如 `executor="dsh"`）会明确返回 `failed` 并说明「不支持的执行器 … 仅支持 pi … 不会静默改用 pi」，不会启动任何 Pi 进程、不会拷贝隔离副本。
 
@@ -22,7 +22,7 @@
 
 ## 二、自动化测试
 
-命令：`python3.12 tests/test_p5_scheduler.py` → **17/17 通过**（P2 4/4、P3 证据 8/8、P3 调度器 33/33、P4 44/44 全部回归通过，合计 **106/106**）。
+命令：`python3.12 tests/test_p5_scheduler.py` → **19/19 通过**（P2 4/4、P3 证据 8/8、P3 调度器 33/33、P4 44/44 全部回归通过，合计 **108/108**）。
 
 | 用例 | 验证内容 |
 |---|---|
@@ -40,12 +40,27 @@
 | `test_stats_switch_missing_usage_marks_role_unknown` | 切换前 Provider 缺 usage、切换后有 30 token 时，B1 `tokens_status="unknown"` 且 `tokens=None`；B2 统计正确 |
 | `test_cancel_running_task_records_development_duration` | 取消运行中任务仍记录 `development_sec` 与 `B1.duration_sec`，写入锁释放 |
 | `test_daemon_auto_reconnects_after_idle_exit` | daemon 空闲退出后新请求自动拉起并保留任务状态 |
+| `test_daemon_idle_check_counts_in_flight_and_drive_workers` | 空闲判定将 `_in_flight` 与 `_drive_workers` 计入活跃执行，避免阻塞步骤期间误退出 |
+| `test_queued_seq_sort_keeps_nanosecond_precision` | 同仓库多排队任务按纳秒序号稳定 FIFO 排序 |
 | `test_host_a_exit_does_not_stop_shared_daemon_for_host_b` | 宿主 A 退出不关闭共享 daemon；宿主 B 经 takeover 后可继续接管 |
 | `test_same_state_dir_different_config_is_rejected` | 同 state_dir 不同配置明确拒绝，不静默复用 |
 | `test_task_a_long_verify_does_not_block_task_b_get` | 长耗时快验期间其他任务 `get` 与 `cancel`（先 takeover）不被阻塞 |
 
-## 三、未完成 / 待实机验收项（不标通过）
+## 三、桌面双宿主与真实跨宿主接管实机验收（通过）
 
-1. **真实跨宿主接管**：已在两个独立 MCP 进程间验证按任务号查询、拒绝非控制方、`takeover` 接管回答/取消、排队与并发拒绝；尚未用 AGY 桌面与 ChatGPT 桌面真实会话各跑一遍。
-2. **桌面宿主两条链路**：ChatGPT 桌面端与 Antigravity 桌面端的 MCP 配置安装/重启/批准与实际派活，需后续按上线步骤实机验证。
-3. **Agent Island 本地通知**与真实 Pi 工具级审批拦截仍待后续。
+统一配置：Antigravity（`~/.gemini/config/mcp_config.json`，`--controller agy-desktop`）与 ChatGPT/Codex 桌面端（`~/.codex/config.toml`，`--controller codex-desktop`）均通过 `/Users/qianqian/.local/bin/python3.12` 启动 `src/agent_dispatch/mcp_server.py`，共享 `--state-dir /Users/qianqian/.local/state/agent-dispatch`；全程不改沙箱/权限策略。
+
+| 场景 | 任务号 | 控制方 | 结果 | 关键证据 |
+|---|---|---|---|---|
+| AGY 桌面端 → Pi 只读 | `p2-f278f5df` | `agy-desktop` | `completed`，返回 `ADP5-AGY-20261220`，零改动 | `session_id=01a29429-4a06-7140-ad38-e8d4b66389e0`；`workbuddy / deepseek-v4.1-flash`；`total_sec=9.275`；B1 tokens `15866`（A/B2 未知保持 `null`/`unknown`）；[p5/desktop-agy-task.json](p5/desktop-agy-task.json) |
+| ChatGPT/Codex 桌面端 → Pi 只读 | `p2-119f6057` | `codex-desktop` | `completed`，返回 `ADP5-CODEX-20261220`，零改动 | `session_id=01a29429-acf8-7027-86bf-124a18b79467`；`workbuddy / deepseek-v4.1-flash`；`total_sec=6.968`；B1 tokens `17833`；[p5/desktop-codex-task.json](p5/desktop-codex-task.json) |
+| 真实跨宿主接管（AGY 派发 → Codex 接管回答） | `p2-773af9a4` | `agy-desktop` → `codex-desktop` | `completed`，返回 `QREPLY:Beta`，零改动 | 5 步实测：① `get` 读到 `waiting_question`；② Codex 未 `takeover` 直接 `reply` 被明确拒绝（`rejected=true`, `isError=true`, 「任务控制权归属于 agy-desktop，请先 takeover 接管」）；③ `takeover` 切换控制权且 B1 token 保持 `8013` 未重发；④ `reply("Beta")` 续接原会话（最终 `16093` tokens、`cacheRead=8576`）；⑤ `wait` 返回 `completed` 与 `QREPLY:Beta`；全程唯一 `session_id=01a29426-b82a-7114-b6eb-04d2a6cd854d`；[p5/desktop-takeover-task.json](p5/desktop-takeover-task.json)、[p5/desktop-takeover-steps.json](p5/desktop-takeover-steps.json) |
+
+补充核对：`~/.local/state/agent-dispatch/daemon.log` 为空（零报错）；`/tmp/adp5-verify/repo-{agy,codex,takeover}` 三个隔离仓库 `git status --short` 均保持干净。
+
+## 四、后续收尾项（非 P5 阻塞）
+
+1. **对外短 Skill 落盘**：编写 `~/Workspace/skills/agent-dispatch/SKILL.md`，让双桌面端按统一短流程调用。
+2. **Codex 临时权限收回验收**：按 `docs/P0_MCP_VERIFICATION.md` 第七节备份并撤销 `writable_roots` / `network_access = true`，再用双桌面端复验 5 项动作。
+3. **Agent Island 本地通知**与真实 Pi 工具级审批拦截待后续补齐。
+4. **实机观察到的 2 处非阻塞统计细节**（后续可顺手修）：① 真实 Pi 流式事件下 `stats.durations.model_wait_sec` 暂为 `null`（未误计为 0）；② `final_brief.stats.durations.total_sec` 在首次 `_finalize` 时偶发早于 `completed_at` 落盘为 `null`（顶层 `stats.durations.total_sec` 已准确记录）。
