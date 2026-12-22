@@ -42,6 +42,17 @@ TOOL_SPEC = {
         "reply (task_id, answer, takeover?) answer a Pi question or a blocked decision option; "
         "get (task_id) read status; cancel (task_id, takeover?) abort; "
         "takeover (task_id) switch the single controller for this task without restarting Pi. "
+        "REQUIRED: as soon as dispatch returns a task_id, the caller MUST show that task_id "
+        "explicitly in its very first user-visible output (progress update, question, or final brief) "
+        "so the user can query or take over from another host. "
+        "WAIT CONTRACT: wait returns timed_out, effective_timeout_sec, attention_required and "
+        "supervisor{alive,phase,delay_reasons,next_wait_sec,recommended_action,summary}. "
+        "When wait times out and supervisor.alive is true, keep calling wait using "
+        "supervisor.next_wait_sec; do NOT abandon an active long-running task after a fixed total "
+        "duration. Only stop waiting when supervisor.recommended_action is done, "
+        "handle_attention, or notify_user (or when attention_required/timed_out=False reports a "
+        "key event). On timed_out=true for a still running/queued task the result is a compact "
+        "snapshot (compact=true); call get for full details. "
         "Optional controller identifies the calling host; defaults to a unique id per MCP process. "
         "Always returns JSON text."
     ),
@@ -243,10 +254,27 @@ def _unregister_host(socket_path: Path, host_id: str | None) -> None:
         pass
 
 
+def _max_wait_sec() -> float:
+    """与 scheduler.max_wait_sec 保持一致（兼容旧 daemon 时也不低于默认上限）。"""
+    raw = os.environ.get("AGENT_DISPATCH_MAX_WAIT_SEC")
+    if raw not in (None, ""):
+        try:
+            value = float(raw)
+            if value > 0:
+                return max(0.1, value)
+        except (TypeError, ValueError):
+            pass
+    return 300.0
+
+
 def _timeout_for(action: str, args: dict) -> float:
     if action == "wait":
-        return max(30.0, float(args.get("timeout_sec") or 30) + 30.0)
-    return 330.0
+        requested = float(args.get("timeout_sec") or 30)
+        # daemon 会按 max_wait_sec 截到上限；socket 留足 effective + 30s 余量
+        effective = max(0.1, min(requested, _max_wait_sec()))
+        return max(30.0, effective + 30.0)
+    # dispatch/reply/get/cancel/takeover 可能包含阻塞步骤（preflight/审查/停止执行器），留足余量
+    return max(330.0, _max_wait_sec() + 60.0)
 
 
 def _daemon_call(state_dir: Path, config_path: str | None, args: dict) -> dict:

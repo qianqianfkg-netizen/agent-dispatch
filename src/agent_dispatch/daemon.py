@@ -60,12 +60,26 @@ def _private_tmp_dir(uid: int | None = None) -> Path:
 
 
 def daemon_socket_path(state_dir: str | Path) -> Path:
+    """共享 daemon socket 路径。
+
+    优先 state_dir/daemon.sock；若路径接近 AF_UNIX 长度上限（95 字节），
+    回退到 state_dir 内的短名（.s/daemon.sock），既不超出长度也仍属该 state_dir；
+    仅当 state_dir 本身过长时才使用用户私有 /tmp 目录。
+    """
     state = Path(state_dir).expanduser().resolve()
     candidate = state / "daemon.sock"
     if len(str(candidate).encode("utf-8")) < 95:
         return candidate
-    digest = hashlib.sha256(str(state).encode("utf-8")).hexdigest()[:16]
-    return _private_tmp_dir() / f"daemon-{digest}.sock"
+    short = state / ".d" / "s"
+    if len(str(short).encode("utf-8")) < 95:
+        return short
+    # 极长 state_dir：优先 /tmp 私有目录；若宿主禁止写 /tmp（嵌套沙箱），
+    # 退回到 state_dir 内的短文件名（可能接近上限，但仍保留可用的唯一路径）。
+    try:
+        digest = hashlib.sha256(str(state).encode("utf-8")).hexdigest()[:16]
+        return _private_tmp_dir() / f"daemon-{digest}.sock"
+    except OSError:
+        return state / "daemon.sock"
 
 
 def config_fingerprint(config_path: str | None) -> str:
@@ -166,9 +180,21 @@ class DaemonServer:
                 self.stop_event.set()
             return idle
 
+    def _connection_timeout(self) -> float:
+        raw = os.environ.get("AGENT_DISPATCH_MAX_WAIT_SEC")
+        limit = 300.0
+        if raw not in (None, ""):
+            try:
+                value = float(raw)
+                if value > 0:
+                    limit = max(0.1, value)
+            except (TypeError, ValueError):
+                pass
+        return max(330.0, limit + 60.0)
+
     def _handle_connection(self, conn: socket.socket) -> None:
         try:
-            conn.settimeout(330.0)
+            conn.settimeout(self._connection_timeout())
             data = b""
             while b"\n" not in data and len(data) < 2 * 1024 * 1024:
                 chunk = conn.recv(65536)
@@ -313,6 +339,11 @@ class DaemonServer:
     def _bind_socket(self, server: socket.socket) -> None:
         old_umask = os.umask(0o077)
         try:
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.socket_path.parent, 0o700)
+            except OSError:
+                pass
             if self.socket_path.exists() or self.socket_path.is_symlink():
                 try:
                     self.socket_path.unlink()

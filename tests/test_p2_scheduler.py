@@ -181,8 +181,12 @@ class P2SchedulerTests(P2TestBase):
             })
             self.assertNotEqual(snap.get("status"), "failed", snap)
             task_id = snap["task_id"]
+            self.assertIn(task_id, snap.get("display_hint", ""), "dispatch 必须提示第一时间展示 task_id")
+            self.assertIn("supervisor", snap)
             snap = self.wait_until(client, task_id)
             self.assertEqual(snap["status"], "completed", snap)
+            self.assertFalse(snap["timed_out"])
+            self.assertEqual(snap["supervisor"]["recommended_action"], "done")
             self.assertEqual(snap["current_provider"], "workbuddy")
             self.assertEqual(snap["actual_provider"], "workbuddy")
             self.assertEqual(snap["actual_model"], "deepseek-v4.1-flash")

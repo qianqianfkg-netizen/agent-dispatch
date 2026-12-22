@@ -638,8 +638,9 @@ class P3Scheduler(Scheduler):
     def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
         if not task.get("p3_enabled") or task.get("p3_finalized"):
             return False
-        task["result"] = rt["final_text"]
-        task["b1_result"] = rt["final_text"]
+        bounded = self._bounded_result_text(task, "result", rt["final_text"])
+        task["result"] = bounded
+        task["b1_result"] = bounded
         # 只有执行器真正完成一轮后才能更新指纹。审批、快验、审查都沿用这一份。
         staging = self._staging.get(task["id"])
         if staging is None or not Path(staging["workdir"]).is_dir():

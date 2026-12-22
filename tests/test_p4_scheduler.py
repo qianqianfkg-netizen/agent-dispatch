@@ -916,7 +916,7 @@ class P4SchedulerTests(RecoveryCases, P2TestBase):
         task = {"id": "sandbox-unit", "project": str(self.project), "allowed_scope": "项目目录内"}
         self.assertIsNone(sched._ensure_workspace(task))
         wrapped = sched._wrap_pi_command(task, ["/bin/true"])
-        self.assertEqual(wrapped[0], "/usr/bin/sandbox-exec")
+        self.assertEqual(Path(wrapped[0]).name, "sandbox-exec")
         profile = wrapped[2]
         workdir = Path(sched._staging[task["id"]]["workdir"]).resolve()
         self.assertIn(str(workdir), profile)

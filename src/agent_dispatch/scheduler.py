@@ -53,6 +53,43 @@ DEFAULT_PAID_FALLBACKS: dict[str, list[list[str]]] = {
     "deepseek-v4-pro": [["deepseek", "deepseek-pro"]],
 }
 COMPLETED_STATUSES = {"completed", "failed", "blocked_needs_decision", "cancelled", "waiting_question"}
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+DEFAULT_MAX_WAIT_SEC = 300.0
+DEFAULT_MAX_RESULT_CHARS = 1_000_000
+COMPACT_SNAPSHOT_FIELDS = (
+    "id", "task_id", "status", "current_step", "project", "executor", "model",
+    "current_provider", "current_model", "actual_provider", "actual_model", "session_id",
+    "controller", "queue_position", "created_at", "updated_at", "timed_out",
+    "effective_timeout_sec", "attention_required", "progress", "supervisor",
+    "last_successful_operation", "rework_rounds", "switch_trail", "stats",
+    "error", "p3_stage", "queued_at", "dequeued_at", "compact",
+)
+
+
+def max_wait_sec() -> float:
+    """单次 wait 的安全上限；默认 300s，可用 AGENT_DISPATCH_MAX_WAIT_SEC 配置。"""
+    raw = os.environ.get("AGENT_DISPATCH_MAX_WAIT_SEC")
+    if raw not in (None, ""):
+        try:
+            value = float(raw)
+            if value > 0:
+                return max(0.1, value)
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_MAX_WAIT_SEC
+
+
+def max_result_chars() -> int:
+    """result 完整返回的字符上限（默认 1,000,000，远高于正常长报告）；仅防极端超大输出。"""
+    raw = os.environ.get("AGENT_DISPATCH_MAX_RESULT_CHARS")
+    if raw not in (None, ""):
+        try:
+            value = int(float(raw))
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_MAX_RESULT_CHARS
 
 
 @dataclass
@@ -412,6 +449,248 @@ class Scheduler:
                 active.update(disk)
             return active
 
+    @staticmethod
+    def _is_queued_task(task: dict[str, Any]) -> bool:
+        decision = task.get("decision") if isinstance(task.get("decision"), dict) else {}
+        return (task.get("status") == "blocked_needs_decision"
+                and decision.get("reason") == "repo_locked")
+
+    def _queue_position_of(self, task: dict[str, Any]) -> int | None:
+        """同仓库排队任务中的 1-based 顺位（仅本地观测，不触发模型调用）。"""
+        if not self._is_queued_task(task):
+            return None
+        root = task.get("queued_lock_root")
+        try:
+            me_at = float(task.get("queued_at") or 0.0)
+            me_seq = int(task.get("queued_seq") or 0)
+            me_created = float(task.get("created_at") or 0.0)
+        except Exception:
+            return 1
+        earlier = 0
+        try:
+            paths = list(self.cfg.state_dir.glob("*.json"))
+        except Exception:
+            paths = []
+        for path in paths:
+            if path.stem == task.get("id"):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or not self._is_queued_task(data):
+                continue
+            if data.get("queued_lock_root") != root:
+                continue
+            try:
+                other = (float(data.get("queued_at") or 0.0), int(data.get("queued_seq") or 0),
+                         float(data.get("created_at") or 0.0), str(data.get("id") or ""))
+            except Exception:
+                continue
+            if other < (me_at, me_seq, me_created, str(task.get("id") or "")):
+                earlier += 1
+        return earlier + 1
+
+    def _supervisor_of(self, task: dict[str, Any], progress: dict[str, Any] | None = None) -> dict[str, Any]:
+        """零模型 Token 消耗的本地监工摘要：只基于已有任务字段与运行期观测推断。"""
+        now = time.time()
+        progress = progress if progress is not None else self._progress_of(task, now)
+        status = str(task.get("status") or "")
+        queued = self._is_queued_task(task)
+        decision = task.get("decision") if isinstance(task.get("decision"), dict) else {}
+        classification = str(progress.get("classification") or "")
+        should_stop = bool(progress.get("should_stop"))
+        limit = max_wait_sec()
+        waited = float(progress.get("waited_sec") or 0.0)
+        quiet = float(progress.get("quiet_sec") or 0.0)
+        p3_stage = str(task.get("p3_stage") or "")
+        current_step = str(task.get("current_step") or "")
+        with self._registry_lock:
+            rt = dict(self._runtime.get(task.get("id") or "", {}) or {})
+        active_tools = rt.get("active_tools") or {}
+
+        # phase
+        if status in ("completed", "failed", "cancelled"):
+            phase = status
+        elif queued:
+            phase = "queued"
+        elif status == "waiting_question":
+            phase = "waiting_question"
+        elif status == "blocked_needs_decision":
+            phase = "blocked_needs_decision"
+        elif status == "reviewing":
+            phase = "verifying" if task.get("verification") is None else "reviewing"
+        elif p3_stage == "reworking" or current_step == "reworking":
+            phase = "reworking"
+        elif current_step == "verifying":
+            phase = "verifying"
+        elif current_step == "switching_provider" or status == "switching":
+            phase = "running"
+        elif status in ("running", "created"):
+            phase = "running"
+        else:
+            phase = status or "running"
+
+        # alive
+        if status in TERMINAL_STATUSES:
+            alive = False
+        elif status in ("waiting_question",) or (status == "blocked_needs_decision" and not queued):
+            alive = False
+        elif should_stop or classification in ("stalled", "disconnected"):
+            alive = False
+        elif status == "running" or queued or status in ("reviewing", "switching", "created"):
+            alive = True
+        else:
+            alive = False
+
+        attention_required = bool(status == "waiting_question" or (status == "blocked_needs_decision" and not queued))
+
+        # delay_reasons：只写真实观测到的数据，不编造
+        reasons: list[str] = []
+        if queued:
+            pos = self._queue_position_of(task)
+            detail = decision.get("detail") or "等待同仓库写入锁"
+            pos_text = f"（当前排第 {pos} 位）" if pos else ""
+            reasons.append(f"正在排队等待同仓写入锁{pos_text}：{detail}")
+        if active_tools:
+            names = sorted({str(v.get("toolName")) for v in active_tools.values() if v.get("toolName")})
+            started = [float(v.get("start_received_at") or 0.0) for v in active_tools.values()]
+            span = ""
+            if started:
+                span = f"，已持续约 {int(max(0.0, time.monotonic() - min(started)))}s"
+            reasons.append(f"工具运行中: {', '.join(names) if names else '未知工具'}{span}")
+        if rt.get("retrying"):
+            reasons.append("模型请求自动重试中")
+        last_op = task.get("last_successful_operation")
+        if isinstance(last_op, dict) and last_op.get("tool"):
+            at = last_op.get("at")
+            age = ""
+            if isinstance(at, (int, float)):
+                age = f"，距今约 {int(max(0.0, now - float(at)))}s"
+            reasons.append(f"最近成功操作: {last_op.get('tool')}{age}")
+        history = task.get("failure_history") if isinstance(task.get("failure_history"), list) else []
+        if history:
+            recent = [item for item in history[-50:]
+                      if isinstance(item, dict) and isinstance(item.get("at"), (int, float))
+                      and now - float(item.get("at")) <= 300]
+            count = len(recent) if recent else len(history)
+            tool = (history[-1] or {}).get("tool") if isinstance(history[-1], dict) else None
+            reasons.append(f"近期发生 {count} 次工具失败并重试" + (f"（最近: {tool}）" if tool else ""))
+        trail = task.get("switch_trail") if isinstance(task.get("switch_trail"), list) else []
+        if trail:
+            last = trail[-1] if isinstance(trail[-1], dict) else {}
+            reason_kind = last.get("reason") or "未知原因"
+            reasons.append(f"已发生 {len(trail)} 次渠道切换（最近原因: {reason_kind}）")
+        review_rounds = sum(1 for r in (task.get("review_history") or [])
+                            if isinstance(r, dict) and int(r.get("round") or 0) > 0)
+        if review_rounds:
+            reasons.append(f"已进入独立审查（第 {review_rounds} 轮）")
+        rework_rounds = int(task.get("rework_rounds") or 0)
+        if rework_rounds:
+            reasons.append(f"已进入第 {rework_rounds} 轮返工")
+        if status == "waiting_question":
+            title = (task.get("question") or {}).get("title") if isinstance(task.get("question"), dict) else None
+            reasons.append("等待用户回答 Pi 的提问" + (f"：{title}" if title else ""))
+        elif status == "blocked_needs_decision" and not queued:
+            detail = decision.get("detail") or decision.get("reason") or "需要 A 决策"
+            reasons.append(f"任务已暂停等待决策：{detail}")
+        elif status == "reviewing":
+            if phase == "verifying":
+                reasons.append("B1 已完成，正在隔离副本执行快验（或写回前校验）")
+            else:
+                reasons.append("快验已通过，正在独立只读审查中")
+        elif status == "running" and not queued:
+            if classification == "model_retry":
+                reasons.append("模型请求重试中")
+            elif classification == "stalled":
+                reasons.append(f"已静默 {quiet}s，无新事件/工具输出，疑似僵死")
+            elif classification == "disconnected":
+                reasons.append(f"执行器进程已退出且无新事件（静默 {quiet}s）")
+            elif classification == "waiting_model" and not reasons:
+                reasons.append("等待模型响应或事件")
+            elif classification == "long_tool" and not any("工具运行中" in r for r in reasons):
+                reasons.append("长工具运行中")
+        if status in TERMINAL_STATUSES:
+            reasons = []
+        elif not reasons:
+            reasons.append("任务刚起步，等待模型或执行器响应" if waited < 120 else "任务持续推进中")
+
+        # recommended_action / next_wait_sec
+        if status in TERMINAL_STATUSES:
+            action = "done"
+            next_wait = 0
+        elif attention_required:
+            action = "handle_attention"
+            next_wait = 0
+        elif not alive:
+            action = "notify_user"
+            next_wait = 0
+        else:
+            action = "continue_wait"
+            if queued:
+                next_wait = 60 if waited < 60 else 120
+            elif phase == "running" and waited < 120:
+                next_wait = 150
+            else:
+                next_wait = 300
+            next_wait = int(min(float(next_wait), float(limit)))
+            next_wait = max(1, next_wait) if limit >= 1 else 1
+            if phase in ("verifying", "reviewing", "reworking"):
+                next_wait = int(min(300.0, float(limit)))
+                next_wait = max(1, next_wait)
+
+        # summary
+        pretty = {
+            "queued": "排队等待同仓写入锁", "running": "执行中", "verifying": "快验中",
+            "reviewing": "独立审查中", "reworking": "返工中", "waiting_question": "等待用户回答",
+            "blocked_needs_decision": "等待 A 决策", "completed": "已完成", "failed": "已失败",
+            "cancelled": "已取消",
+        }.get(phase, phase)
+        if status in TERMINAL_STATUSES:
+            summary = f"任务{pretty}，无需继续等待。"
+        elif attention_required:
+            summary = f"任务{pretty}（{reasons[0] if reasons else '需要人工介入'}），请处理后再继续。"
+        elif not alive:
+            summary = f"任务疑似异常（{reasons[0] if reasons else '无进展'}），建议通知用户并核实，不建议继续空等。"
+        else:
+            tail = "；".join(reasons[:3])
+            summary = f"任务仍在推进（{pretty}，已耗时约 {int(waited)}s）：{tail}；建议继续 wait 约 {next_wait}s。"
+
+        return {
+            "alive": bool(alive),
+            "phase": phase,
+            "delay_reasons": reasons,
+            "next_wait_sec": int(next_wait),
+            "recommended_action": action,
+            "summary": summary,
+        }
+
+    def _bounded_result_text(self, task: dict[str, Any], field: str, text: Any) -> Any:
+        """完整保留长文本；仅在极端超大输出时显式标记截断并落盘完整文件（绝不静默截断）。"""
+        if not isinstance(text, str):
+            return text
+        limit = max_result_chars()
+        if len(text) <= limit:
+            if not task.get(f"{field}_truncated"):
+                task.pop(f"{field}_truncated", None)
+                task.pop(f"{field}_full_path", None)
+                task.pop(f"{field}_original_chars", None)
+            return text
+        results_dir = self.cfg.state_dir / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        full_path = results_dir / f"{task['id']}-{field}.txt"
+        full_path.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(full_path, 0o600)
+        except Exception:
+            pass
+        task[f"{field}_truncated"] = True
+        task[f"{field}_full_path"] = str(full_path)
+        task[f"{field}_original_chars"] = len(text)
+        marker = (f"\n\n[结果过长已截断：原文 {len(text)} 字符，仅保留前 {limit} 字符；"
+                  f"完整输出已保存到文件 {full_path}]")
+        return text[:limit] + marker
+
     def _snapshot(self, task: dict[str, Any]) -> dict[str, Any]:
         fields = (
             "id", "status", "project", "model", "executor", "current_provider", "current_model",
@@ -420,10 +699,18 @@ class Scheduler:
             "question_answer", "last_question_answer", "question_send_failed", "stats",
             "acceptance", "user_request", "task_type", "allowed_scope", "created_at", "updated_at",
             "controller", "controller_history", "queued_at", "queued_lock_root", "dequeued_at",
+            "result_truncated", "result_full_path", "result_original_chars",
         )
         snap = {key: task.get(key) for key in fields if key in task}
         snap["task_id"] = task["id"]
+        status = task.get("status")
+        if task.get("question_at") is not None and status == "waiting_question":
+            snap["question_at"] = task.get("question_at")
         snap["progress"] = self._progress_of(task)
+        snap["supervisor"] = self._supervisor_of(task, snap["progress"])
+        queue_position = self._queue_position_of(task)
+        if queue_position is not None:
+            snap["queue_position"] = queue_position
         if isinstance(task.get("stats"), dict):
             snap["stats"] = stats_mod.strip_internal_stats(task["stats"])
         for key in ("pending_approval", "approval_history", "failure_history"):
@@ -1405,7 +1692,7 @@ class Scheduler:
                     return
                 # 只有 settled、未中止、有非空最终回复且实际模型校验通过才算完成
                 task["status"] = "completed"
-                task["result"] = rt["final_text"]
+                task["result"] = self._bounded_result_text(task, "result", rt["final_text"])
                 task["current_step"] = "completed"
                 task["error"] = None
                 self._save(task)
@@ -1417,7 +1704,22 @@ class Scheduler:
 
     # ------------------------------------------------------------------ public api
     def dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._dispatch_locked(args)
+        snap = self._dispatch_locked(args)
+        if isinstance(snap, dict) and snap.get("task_id"):
+            task_id = str(snap["task_id"])
+            snap["display_hint"] = (
+                f"任务已受理，task_id={task_id}。请第一时间在给用户的首条可见输出"
+                f"（进度更新、提问或最终简报）中显式展示 task_id={task_id}，方便跨宿主查询或 takeover。"
+            )
+            if snap.get("status") not in ("completed", "failed", "cancelled"):
+                sup = snap.get("supervisor") or {}
+                snap["wait_hint"] = (
+                    "wait 超时返回且 supervisor.alive 为 true 时，按 supervisor.next_wait_sec 继续 wait；"
+                    "不要按固定总时长放弃活跃长任务。"
+                )
+                if sup.get("recommended_action") == "handle_attention":
+                    snap["wait_hint"] += " 当前已需人工介入（waiting_question / blocked_needs_decision），请先处理。"
+        return snap
 
     def _dispatch_locked(self, args: dict[str, Any]) -> dict[str, Any]:
         project = str(Path(str(args.get("project") or ".")).expanduser().resolve())
@@ -1492,7 +1794,9 @@ class Scheduler:
         task = self._load(task_id)
         if task is None:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
-        deadline = time.time() + max(0.1, min(float(timeout_sec), 120.0))
+        limit = max_wait_sec()
+        effective_timeout = max(0.1, min(float(timeout_sec), limit))
+        deadline = time.time() + effective_timeout
         while True:
             with self._lock_for(task_id):
                 refreshed = self._load(task_id)
@@ -1500,10 +1804,45 @@ class Scheduler:
                     task = refreshed
                 self._drive(task)
                 if task["status"] in COMPLETED_STATUSES:
-                    return self._snapshot(task)
+                    return self._wait_snapshot(task, timed_out=False,
+                                               effective_timeout=effective_timeout)
                 if time.time() >= deadline:
-                    return self._snapshot(task)
+                    return self._wait_snapshot(task, timed_out=True,
+                                               effective_timeout=effective_timeout)
             time.sleep(0.2)
+
+    def _attention_required_of(self, task: dict[str, Any]) -> bool:
+        if self._is_queued_task(task):
+            # 同仓写锁排队不是需人工拍板的异常：仍按活跃排队由监工续等
+            return False
+        return task.get("status") in ("waiting_question", "blocked_needs_decision")
+
+    def _wait_snapshot(self, task: dict[str, Any], *, timed_out: bool,
+                       effective_timeout: float) -> dict[str, Any]:
+        snap = self._snapshot(task)
+        attention = self._attention_required_of(task)
+        timed_out_flag = bool(timed_out)
+        snap["timed_out"] = timed_out_flag
+        snap["effective_timeout_sec"] = round(float(effective_timeout), 3)
+        snap["attention_required"] = attention
+        if snap.get("status") == "waiting_question" and task.get("question_at") is not None:
+            snap["question_at"] = task.get("question_at")
+        queued = self._is_queued_task(task)
+        if timed_out_flag and not attention and (snap.get("status") == "running" or queued):
+            # 超时且任务仍活跃（运行/排队）：精简快照省 Token；完整数据可随时 get
+            compact: dict[str, Any] = {}
+            for key in COMPACT_SNAPSHOT_FIELDS:
+                if key == "compact":
+                    continue
+                if key in snap:
+                    compact[key] = snap[key]
+                elif key == "queue_position" and queued:
+                    compact[key] = snap.get("queue_position")
+            compact["compact"] = True
+            compact["full_snapshot_hint"] = f"超时且任务仍活跃，已返回精简快照；完整数据请调用 get(task_id={task['id']})"
+            return compact
+        snap["compact"] = False
+        return snap
 
     def _mark_question_executor_lost(self, task: dict[str, Any], answer: str | None = None,
                                      detail: str | None = None) -> None:
