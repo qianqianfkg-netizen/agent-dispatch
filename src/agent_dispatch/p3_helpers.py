@@ -30,6 +30,43 @@ IGNORED_DIRS = {
     ".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache",
     ".next", ".tooling", ".mypy_cache", "dist", "build", ".build", "coverage",
 }
+# 仅这两个依赖目录在隔离副本中以只读符号链接复用，绝不复制、绝不写回原仓
+LINKED_READONLY_DIRS = {".venv", "node_modules"}
+# 工具缓存统一引流到隔离临时目录，避免写入只读位置失败
+CACHE_ENV_SUBDIRS = {
+    "XDG_CACHE_HOME": "cache/xdg",
+    "RUFF_CACHE_DIR": "cache/ruff",
+    "MYPY_CACHE_DIR": "cache/mypy",
+    "PYTEST_CACHE_DIR": "cache/pytest",
+    "PIP_CACHE_DIR": "cache/pip",
+    "UV_CACHE_DIR": "cache/uv",
+    "NPM_CONFIG_CACHE": "cache/npm",
+    "PNPM_STORE_DIR": "cache/pnpm-store",
+    "CLANG_MODULE_CACHE_PATH": "cache/clang",
+    "SWIFT_MODULECACHE_PATH": "cache/swift",
+}
+
+
+def ignored_rel(rel: str) -> bool:
+    """快照、manifest 与写回逻辑都严格忽略 IGNORED_DIRS 覆盖的路径。"""
+    parts = Path(rel).parts
+    return not parts or any(part in IGNORED_DIRS for part in parts)
+
+
+def isolated_env(temp_root: Path, base: dict[str, str] | None = None) -> dict[str, str]:
+    """构造隔离环境：临时目录与常见工具缓存全部指向本次隔离根内可写子目录。"""
+    env = dict(os.environ if base is None else base)
+    tmpdir = temp_root / "tmp"
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    env.update({"TMPDIR": str(tmpdir), "TMP": str(tmpdir), "TEMP": str(tmpdir)})
+    pycache = temp_root / "pycache"
+    pycache.mkdir(parents=True, exist_ok=True)
+    env["PYTHONPYCACHEPREFIX"] = str(pycache)
+    for key, rel in CACHE_ENV_SUBDIRS.items():
+        target = temp_root / rel
+        target.mkdir(parents=True, exist_ok=True)
+        env[key] = str(target)
+    return env
 
 
 def file_sha256(path: Path) -> str | None:
@@ -111,6 +148,8 @@ def _filesystem_snapshot(repo: Path) -> dict[str, Any]:
         for f in files:
             fp = base / f
             rel = str(fp.relative_to(repo))
+            if ignored_rel(rel):
+                continue
             if fp.is_symlink() or fp.is_file():
                 entry = _entry_of(repo, rel, "??")
                 if entry is not None:
@@ -143,7 +182,7 @@ def git_snapshot(repo: Path) -> dict[str, Any]:
                         "status": " D", "exists": False, "symlink": False, "hash": None,
                         "renamed_source": True,
                     }
-            if path:
+            if path and evidence.safe_rel(path) and not ignored_rel(path):
                 entry = _entry_of(repo, path, status_code)
                 if entry is not None:
                     entries[path] = entry
@@ -166,7 +205,7 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
     deleted: set[str] = set()
     all_paths = set(base_entries) | set(cur_entries)
     for path in sorted(all_paths):
-        if not evidence.safe_rel(path):
+        if not evidence.safe_rel(path) or ignored_rel(path):
             continue
         b = base_entries.get(path)
         c = cur_entries.get(path)
@@ -208,7 +247,7 @@ def git_delta(baseline: dict[str, Any], current: dict[str, Any], repo: Path) -> 
                 if len(parts) < 2:
                     continue
                 code, path = parts[0], parts[-1]
-                if not evidence.safe_rel(path):
+                if not evidence.safe_rel(path) or ignored_rel(path):
                     continue
                 if code.startswith("A"):
                     added.add(path)
@@ -255,18 +294,40 @@ def changes_summary(changes: dict[str, Any]) -> str:
 
 
 def _copy_isolated(project: Path, dest: Path) -> None:
+    """复制隔离副本：跳过依赖/缓存/敏感文件，仅把已有的 .venv 与 node_modules 以只读链接复用。"""
+    root = Path(project)
+    linked: list[str] = []
+
     def ignore(directory: str, names: list[str]) -> list[str]:
         base = Path(directory)
         ignored: list[str] = []
         for name in names:
+            path = base / name
+            if (name in LINKED_READONLY_DIRS and not path.is_symlink() and path.is_dir()
+                    and not evidence.sensitive_path(name)):
+                try:
+                    rel = str(path.relative_to(root))
+                except ValueError:
+                    ignored.append(name)
+                    continue
+                linked.append(rel)
+                ignored.append(name)
+                continue
             if name in IGNORED_DIRS or evidence.sensitive_path(name):
                 ignored.append(name)
                 continue
-            if (base / name).is_symlink():
+            if path.is_symlink():
                 ignored.append(name)
         return ignored
 
     shutil.copytree(project, dest, ignore=ignore, symlinks=False)
+    for rel in linked:
+        src = (root / rel).resolve()
+        dst = Path(dest) / rel
+        if dst.exists() or dst.is_symlink():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(src), str(dst))
 
 
 def _sandbox_command(temp_root: Path, command: str) -> list[str] | None:
@@ -317,9 +378,7 @@ def run_verify(project: Path, command: str | None, timeout_sec: int = 120) -> di
         except Exception as exc:
             return _verify_result("cannot_start", command, ran=False, output=f"验证副本创建失败: {exc}",
                                   duration_sec=time.time() - started, isolated=False, sandboxed=True)
-        tmpdir = temp_root / "tmp"
-        tmpdir.mkdir(exist_ok=True)
-        env = dict(os.environ, TMPDIR=str(tmpdir), TMP=str(tmpdir), TEMP=str(tmpdir))
+        env = isolated_env(temp_root)
         try:
             proc = subprocess.run(sandbox_cmd, cwd=str(work), capture_output=True, text=True,
                                   timeout=timeout_sec, env=env)
@@ -340,6 +399,17 @@ def run_verify(project: Path, command: str | None, timeout_sec: int = 120) -> di
 def verification_passed(verification: dict[str, Any] | None) -> bool:
     return bool(verification and verification.get("status") == "passed"
                 and verification.get("ran") is True and verification.get("exit_code") == 0)
+
+
+REVIEW_FORMAT_FIX_PROMPT = (
+    "你的上一条回复无法被严格解析为审查结论。不要重复审查过程，直接给出最终结论：\n"
+    "第一行必须严格是以下三种之一（无 Markdown 加粗、无前缀、无多余空格，且全文只能有一个 REVIEW_VERDICT 行）：\n"
+    "REVIEW_VERDICT: PASS\n"
+    "REVIEW_VERDICT: NEEDS_CHANGES\n"
+    "REVIEW_VERDICT: CANNOT_VERIFY\n"
+    "若为 NEEDS_CHANGES，从第二行起按“位置/影响/证据/验证办法”列出每条问题；"
+    "若为 CANNOT_VERIFY，从第二行起说明证据不足的原因。"
+)
 
 
 def parse_review_verdict(text: str) -> tuple[str | None, str]:

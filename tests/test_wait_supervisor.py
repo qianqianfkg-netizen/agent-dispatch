@@ -255,6 +255,42 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertFalse(final["supervisor"]["alive"])
         self.assertIn("user_request", final)
 
+    def test_timeout_reviewing_and_switching_return_compact_snapshot(self) -> None:
+        sched = self.make_scheduler()
+        reviewing = self.base_task("t-reviewing", "reviewing", current_step="reviewing",
+                                   p3_stage="reviewing", verification={"status": "passed"},
+                                   changes={"files": ["src/app.py"], "added": [], "modified": ["src/app.py"],
+                                            "deleted": []},
+                                   review_history=[{"round": 1, "verdict": "NEEDS_CHANGES",
+                                                    "issues": "x" * 500}])
+        self.write_task(reviewing)
+        snap = sched.wait("t-reviewing", 0.2)
+        self.assertTrue(snap["timed_out"], snap)
+        self.assertFalse(snap["attention_required"])
+        self.assertTrue(snap.get("compact"), snap)
+        self.assertEqual(snap["status"], "reviewing")
+        for omitted in ("user_request", "acceptance", "review_history", "changes", "verification"):
+            self.assertNotIn(omitted, snap, f"审查期间超时不应返回大字段 {omitted}")
+        self.assertIn("get", snap.get("full_snapshot_hint", ""))
+        self.assertEqual(snap["supervisor"]["recommended_action"], "continue_wait")
+        full = sched.get("t-reviewing")
+        self.assertIn("user_request", full)
+
+        switching = self.base_task("t-switching", "switching", current_step="switching_provider",
+                                   switch_trail=[{"reason": "pool_unavailable"}])
+        self.write_task(switching)
+        snap2 = sched.wait("t-switching", 0.2)
+        self.assertTrue(snap2["timed_out"], snap2)
+        self.assertTrue(snap2.get("compact"), snap2)
+        self.assertEqual(snap2["status"], "switching")
+        self.assertNotIn("user_request", snap2)
+
+    def test_tool_spec_documents_reply_verify_command_and_compact_states(self) -> None:
+        desc = mcp_server.TOOL_SPEC["description"]
+        self.assertIn("verify_command", desc)
+        self.assertIn("reviewing/switching", desc)
+        self.assertIn("verify_command", mcp_server.TOOL_SPEC["inputSchema"]["properties"])
+
     def test_wait_early_wakes_on_waiting_question_with_attention_fields(self) -> None:
         import threading
         sched = self.make_scheduler()

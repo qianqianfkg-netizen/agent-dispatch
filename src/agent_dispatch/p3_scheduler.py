@@ -218,13 +218,15 @@ class P3Scheduler(Scheduler):
                 self._save(task)
                 self._queue_notify_released(task)
 
-    def _save(self, task: dict[str, Any]) -> None:
-        if task["status"] in ("failed", "cancelled", "completed"):
+    def _save(self, task: dict[str, Any]) -> bool:
+        saved = super()._save(task)
+        if saved and task["status"] in ("failed", "cancelled", "completed"):
+            # 先确认终态已成功落盘，再清理隔离副本与基线；被取消/并发覆盖时不清理。
             self._baselines.pop(task["id"], None)
             staging = self._staging.pop(task["id"], None)
             if staging:
                 shutil.rmtree(Path(staging["workdir"]).parent, ignore_errors=True)
-        return super()._save(task)
+        return saved
 
     def _needs_bugfix_skill(self, task: dict[str, Any]) -> bool:
         return task.get("task_type") in BUGFIX_TYPES
@@ -276,8 +278,11 @@ class P3Scheduler(Scheduler):
             base = Path(dirpath)
             for name in list(dirnames):
                 p = base / name
+                rel = str(p.relative_to(root))
+                if name in h.IGNORED_DIRS:
+                    dirnames.remove(name)
+                    continue
                 if p.is_symlink():
-                    rel = str(p.relative_to(root))
                     try:
                         target = os.readlink(p)
                     except OSError:
@@ -288,6 +293,8 @@ class P3Scheduler(Scheduler):
             for name in filenames:
                 p = base / name
                 rel = str(p.relative_to(root))
+                if h.ignored_rel(rel):
+                    continue
                 try:
                     if p.is_symlink():
                         target = os.readlink(p)
@@ -596,13 +603,7 @@ class P3Scheduler(Scheduler):
         st = self._staging.get(task["id"])
         if not st:
             return None
-        env = os.environ.copy()
-        tmp = Path(st["workdir"]).parent / "tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
-        env["TMPDIR"] = str(tmp)
-        env["TMP"] = str(tmp)
-        env["TEMP"] = str(tmp)
-        return env
+        return h.isolated_env(Path(st["workdir"]).parent)
 
     def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
         if self._needs_bugfix_skill(task):
@@ -663,7 +664,7 @@ class P3Scheduler(Scheduler):
         workdir = Path(staging["workdir"]).resolve()
         project = Path(task["project"]).resolve()
         for rel in sorted(touched):
-            if not evidence.safe_rel(rel):
+            if not evidence.safe_rel(rel) or h.ignored_rel(rel):
                 continue
             src = workdir / rel
             dst = project / rel
@@ -678,9 +679,13 @@ class P3Scheduler(Scheduler):
                 continue
             if src.exists() and src.is_file() and src.resolve().is_relative_to(workdir):
                 dst.parent.mkdir(parents=True, exist_ok=True)
+                data = src.read_bytes()
+                if not dst.is_symlink() and dst.is_file() and dst.read_bytes() == data:
+                    # 内容完全一致时不重写，避免无意义地刷新修改时间
+                    continue
                 if dst.is_symlink():
                     dst.unlink()
-                dst.write_bytes(src.read_bytes())
+                dst.write_bytes(data)
             else:
                 if dst.is_symlink() or dst.is_file():
                     dst.unlink()
@@ -691,7 +696,7 @@ class P3Scheduler(Scheduler):
         applied = staging.get("applied") or {}
         conflicts: list[str] = []
         for rel in sorted(touched):
-            if not evidence.safe_rel(rel):
+            if not evidence.safe_rel(rel) or h.ignored_rel(rel):
                 continue
             path = project / rel
             expected = applied.get(rel) if rel in applied else entries.get(rel)
@@ -849,6 +854,106 @@ class P3Scheduler(Scheduler):
         return self._call_blocking(
             task, lambda: h.run_verify(project, task.get("verify_command")))
 
+    def _verify_failure_signature(self, verification: dict[str, Any]) -> str:
+        basis = json.dumps({
+            "command": verification.get("command"),
+            "exit_code": verification.get("exit_code"),
+            "output": str(verification.get("output") or "")[-800:],
+        }, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+    def _start_verify_rework(self, task: dict[str, Any], verification: dict[str, Any],
+                             changes: dict[str, Any]) -> bool:
+        """快验失败但仍有返工预算时，自动送回 B1 原会话修复并重新快验。"""
+        if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
+            return False
+        provider = str(task.get("current_provider") or task.get("actual_provider") or "")
+        model = str(task.get("current_model") or task.get("actual_model") or "")
+        if not task.get("session_id") or not provider or not model:
+            return False
+        if not self._resume_workspace(task):
+            return False
+        task["p3_stage"] = "reworking"
+        task["status"] = "running"
+        task["current_step"] = "reworking"
+        output_tail = str(verification.get("output") or "")[-1200:]
+        rework_prompt = (
+            f"[Agent Dispatch 验证返工] 任务号: {task['id']}\n"
+            f"原始需求: {task.get('user_request')}\n"
+            f"验收标准: {json.dumps(task.get('acceptance') or [], ensure_ascii=False)}\n"
+            f"允许范围: {task.get('allowed_scope')}\n"
+            f"已批准范围外文件: {json.dumps(task.get('scope_approved_files') or [], ensure_ascii=False)}\n"
+            f"隔离快验失败: command={verification.get('command')} exit={verification.get('exit_code')}\n"
+            f"验证输出摘要:\n{output_tail}\n"
+            f"当前改动: {h.changes_summary(changes)}\n"
+            "请在原会话中根据上述验证输出直接修复问题并重新自测；"
+            "不得越出允许范围、不得执行 git add/commit/push；完成后报告修复内容与验证结果。"
+        )
+        self._start_pi(task, provider, model, rework_prompt, resume=True)
+        if task.get("status") != "running" or not self._rpcs.get(task["id"]):
+            return False
+        staging = self._staging.get(task["id"])
+        if staging is not None:
+            staging["pending_manifest"] = None
+            self._persist_staging(task)
+        task["rework_rounds"] = task.get("rework_rounds", 0) + 1
+        task.setdefault("rework_history", []).append({
+            "round": task["rework_rounds"], "at": _now(), "kind": "verification",
+            "issues": f"快验失败 exit={verification.get('exit_code')}\n{output_tail}",
+            "changes_before": h.changes_fingerprint(changes), "changes_before_summary": h.changes_summary(changes),
+            "verification_before": {"status": verification.get("status"), "exit_code": verification.get("exit_code"),
+                                    "command": verification.get("command")},
+            "session_id": task.get("session_id"), "provider": provider, "model": model, "status": "started",
+        })
+        self._save(task)
+        return True
+
+    def _handle_verify_failure(self, task: dict[str, Any], verification: dict[str, Any],
+                               changes: dict[str, Any]) -> None:
+        """失败分流：有进展且还有轮次则自动返工；无进展/超限/无法启动才暂停交 A。"""
+        status = verification.get("status")
+        if status == "isolation_unavailable":
+            self._save(task)
+            self._pause(task, "verification_isolation_unavailable",
+                        verification.get("output") or "当前宿主缺少有效沙箱隔离能力，未执行快验")
+            return
+        if status == "cannot_start":
+            self._save(task)
+            self._pause(task, "verification_unavailable", verification.get("output") or "快验无法启动")
+            return
+        if status != "failed":
+            self._save(task)
+            self._pause(task, "verification_failed",
+                        f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
+            return
+        signature = self._verify_failure_signature(verification)
+        changes_fp = h.changes_fingerprint(changes)
+        previous = task.get("previous_verify_failure") or {}
+        no_progress = (previous.get("signature") == signature
+                       and previous.get("changes_fp") == changes_fp)
+        task["previous_verify_failure"] = {
+            "signature": signature, "changes_fp": changes_fp,
+            "exit_code": verification.get("exit_code"), "at": _now(),
+        }
+        max_rounds = int(task.get("max_rework_rounds", 2))
+        can_rework = bool(task.get("session_id")) and not no_progress and int(task.get("rework_rounds", 0)) < max_rounds
+        if can_rework:
+            self._save(task)
+            if self._cancelled_on_disk(task):
+                return
+            if self._start_verify_rework(task, verification, changes):
+                return
+            # 返工启动失败（如隔离副本完整性失败、repo_locked、执行器失败）已自行落盘终态/暂停态，不得覆盖
+            if task.get("status") in ("failed", "cancelled", "blocked_needs_decision"):
+                return
+        detail = (f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
+        if no_progress:
+            detail = "连续两轮同一验证失败且无代码进展；" + detail
+        elif int(task.get("rework_rounds", 0)) >= max_rounds:
+            detail = f"已达最大返工轮次（{max_rounds}）；" + detail
+        self._save(task)
+        self._pause(task, "verification_failed", detail)
+
     def _verify_project(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
         task["changes"] = changes
         task["p3_stage"] = "reviewing"
@@ -858,18 +963,6 @@ class P3Scheduler(Scheduler):
         if self._cancelled_on_disk(task):
             return
         has_rework = task.get("rework_rounds", 0) > 0
-
-        def verification_pause(verification: dict[str, Any]) -> None:
-            status = verification.get("status")
-            if status == "isolation_unavailable":
-                self._pause(task, "verification_isolation_unavailable",
-                            verification.get("output") or "当前宿主缺少有效沙箱隔离能力，未执行快验")
-            elif status == "cannot_start":
-                self._pause(task, "verification_unavailable",
-                            verification.get("output") or "快验无法启动")
-            else:
-                self._pause(task, "verification_failed",
-                            f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
 
         if not changes["files"]:
             verification = self._run_verify(task, project)
@@ -885,8 +978,7 @@ class P3Scheduler(Scheduler):
             if self._cancel_requested(task):
                 return
             if status not in ("unconfigured", "passed"):
-                self._save(task)
-                verification_pause(verification)
+                self._handle_verify_failure(task, verification, changes)
                 return
             self._save(task)
             if self._cancelled_on_disk(task):
@@ -930,11 +1022,10 @@ class P3Scheduler(Scheduler):
         status = verification.get("status")
         if status == "unconfigured":
             self._save(task)
-            self._pause(task, "verification_missing", "未配置快验，不能放行代码改动")
+            self._pause(task, "verification_missing", "未配置快验，不能放行代码改动，请通过 verify_command 补齐后重试")
             return
         if status != "passed":
-            self._save(task)
-            verification_pause(verification)
+            self._handle_verify_failure(task, verification, changes)
             return
         review_skill = h.skill_info(self.cfg.review_skill_path)
         task["review_skill"] = review_skill
@@ -982,11 +1073,75 @@ class P3Scheduler(Scheduler):
         )
         return "\n".join(parts)
 
+    @staticmethod
+    def _review_handshake(rpc: PiRpc) -> str | None:
+        session_id = None
+        cursor = 0
+        rpc.send({"id": "state", "type": "get_state"})
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            recs, cursor = rpc.snapshot(cursor)
+            for rec in recs:
+                if rec.get("type") == "response" and rec.get("command") == "get_state" and rec.get("success"):
+                    data = rec.get("data") or {}
+                    session_id = data.get("sessionId") or data.get("session_id") or session_id
+            if session_id is not None or rpc.proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        return session_id
+
+    @staticmethod
+    def _review_turn(rpc: PiRpc, cursor: int, prompt: str) -> tuple[dict[str, Any], int]:
+        turn: dict[str, Any] = {
+            "final_text": "", "error": None, "actual_provider": None, "actual_model": None,
+            "settled": False, "aborted": False, "usage_samples": [],
+        }
+        pending_usage: dict[str, Any] | None = None
+        rpc.send({"id": f"prompt-review-{time.time_ns()}", "type": "prompt", "message": prompt})
+        deadline = time.time() + REVIEW_TIMEOUT_SEC
+        while time.time() < deadline:
+            recs, cursor = rpc.snapshot(cursor)
+            for rec in recs:
+                rtype = rec.get("type")
+                if rtype == "message_update":
+                    usage = rec.get("usage")
+                    if isinstance(usage, dict):
+                        pending_usage = usage
+                elif rtype == "message_end":
+                    msg = rec.get("message") or {}
+                    if msg.get("role") == "assistant":
+                        turn["actual_provider"] = msg.get("provider") or turn["actual_provider"]
+                        turn["actual_model"] = msg.get("model") or turn["actual_model"]
+                        parts = [c.get("text", "") for c in msg.get("content") or [] if c.get("type") == "text"]
+                        if parts:
+                            turn["final_text"] = "".join(parts)
+                        if msg.get("stopReason") == "error":
+                            turn["error"] = msg.get("errorMessage") or "assistant error"
+                        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else rec.get("usage")
+                        if not isinstance(usage, dict):
+                            usage = pending_usage
+                        turn["usage_samples"].append(usage if isinstance(usage, dict) else None)
+                        pending_usage = None
+                elif rtype == "agent_settled":
+                    turn["settled"] = True
+                    turn["aborted"] = bool(rec.get("aborted"))
+            if turn["settled"]:
+                break
+            if rpc.proc.poll() is not None:
+                time.sleep(0.1)
+                recs, cursor = rpc.snapshot(cursor)
+                for rec in recs:
+                    if rec.get("type") == "agent_settled":
+                        turn["settled"] = True
+                break
+            time.sleep(0.15)
+        if pending_usage is not None:
+            turn["usage_samples"].append(pending_usage)
+        return turn, cursor
+
     def _run_review_pi(self, project: Path, provider: str, model: str, prompt: str,
                        forbidden_sessions: set[str], task: dict[str, Any] | None = None) -> dict[str, Any]:
         started_at = time.time()
-        usage_samples: list[dict[str, Any]] = []
-        pending_usage: dict[str, Any] | None = None
         skill = self.cfg.review_skill_path
         skill_now = h.skill_info(skill)
         if not (skill_now.get("exists") and skill_now.get("readable") and skill_now.get("sha256")):
@@ -1001,95 +1156,64 @@ class P3Scheduler(Scheduler):
         rpc = PiRpc(args, str(project))
         if task is not None:
             self._set_blocker_proc(task["id"], rpc.proc)
-        session_id = None
-        final_text = ""
-        error = None
-        actual_provider = None
-        actual_model = None
-        settled = False
-        aborted = False
-        prompt_sent = False
-        cursor = 0
         try:
-            rpc.send({"id": "state", "type": "get_state"})
-            deadline = time.time() + 15
-            while time.time() < deadline:
-                recs, cursor = rpc.snapshot(cursor)
-                for rec in recs:
-                    if rec.get("type") == "response" and rec.get("command") == "get_state" and rec.get("success"):
-                        data = rec.get("data") or {}
-                        session_id = data.get("sessionId") or data.get("session_id") or session_id
-                if session_id is not None or rpc.proc.poll() is not None:
-                    break
-                time.sleep(0.05)
+            session_id = self._review_handshake(rpc)
             if not session_id or session_id in forbidden_sessions:
-                rpc.close()
                 return {"session_id": session_id, "final_text": "", "error": "审查会话身份无效或复用了已有会话",
                         "actual_provider": None, "actual_model": None, "settled": False, "aborted": False,
                         "prompt_sent": False, "session_invalid": True,
                         "duration_sec": round(max(0.0, time.time() - started_at), 3),
                         "usage_samples": []}
-            rpc.send({"id": "prompt-review", "type": "prompt", "message": prompt})
-            prompt_sent = True
-            deadline = time.time() + REVIEW_TIMEOUT_SEC
-            while time.time() < deadline:
-                recs, cursor = rpc.snapshot(cursor)
-                for rec in recs:
-                    rtype = rec.get("type")
-                    if rtype == "message_update":
-                        usage = rec.get("usage")
-                        if isinstance(usage, dict):
-                            pending_usage = usage
-                    elif rtype == "message_end":
-                        msg = rec.get("message") or {}
-                        if msg.get("role") == "assistant":
-                            actual_provider = msg.get("provider") or actual_provider
-                            actual_model = msg.get("model") or actual_model
-                            parts = [c.get("text", "") for c in msg.get("content") or [] if c.get("type") == "text"]
-                            if parts:
-                                final_text = "".join(parts)
-                            if msg.get("stopReason") == "error":
-                                error = msg.get("errorMessage") or "assistant error"
-                            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else rec.get("usage")
-                            if not isinstance(usage, dict):
-                                usage = pending_usage
-                            if isinstance(usage, dict):
-                                usage_samples.append(usage)
-                            else:
-                                usage_samples.append(None)
-                            pending_usage = None
-                    elif rtype == "agent_settled":
-                        settled = True
-                        aborted = bool(rec.get("aborted"))
-                if settled:
-                    break
-                if rpc.proc.poll() is not None:
-                    time.sleep(0.1)
-                    recs, cursor = rpc.snapshot(cursor)
-                    for rec in recs:
-                        if rec.get("type") == "agent_settled":
-                            settled = True
-                    break
-                time.sleep(0.15)
+            turn, cursor = self._review_turn(rpc, 0, prompt)
+            review: dict[str, Any] = {
+                "session_id": session_id, "final_text": turn["final_text"], "error": turn["error"],
+                "actual_provider": turn["actual_provider"], "actual_model": turn["actual_model"],
+                "settled": turn["settled"], "aborted": turn["aborted"], "prompt_sent": True,
+                "session_invalid": False, "skill_invalid": False,
+                "usage_samples": list(turn["usage_samples"]), "format_follow_up": False,
+            }
+            # 仅当首轮格式解析失败时，在关闭同一个只读 B2 会话前自动追问一次格式纠正；仍不猜结论。
+            first_verdict, _ = h.parse_review_verdict(str(turn["final_text"]))
+            healthy = (first_verdict is None and turn["settled"] and not turn["aborted"]
+                       and not turn["error"] and str(turn["final_text"]).strip()
+                       and (turn["actual_provider"] in (None, provider))
+                       and (turn["actual_model"] in (None, model))
+                       and (task is None or not self._cancel_requested(task)))
+            if healthy:
+                review["format_follow_up"] = True
+                retry, cursor = self._review_turn(rpc, cursor, h.REVIEW_FORMAT_FIX_PROMPT)
+                review["usage_samples"].extend(retry["usage_samples"])
+                # 追问轮次的失败态（error/aborted/未结算）必须同步，不能因 text 为空而静默吞错
+                if retry["actual_provider"]:
+                    review["actual_provider"] = retry["actual_provider"]
+                if retry["actual_model"]:
+                    review["actual_model"] = retry["actual_model"]
+                if str(retry["final_text"]).strip():
+                    review["final_text"] = retry["final_text"]
+                if retry["error"] or retry["aborted"] or not retry["settled"]:
+                    review["settled"] = retry["settled"]
+                    review["aborted"] = retry["aborted"]
+                    review["error"] = retry["error"]
+            review["duration_sec"] = round(max(0.0, time.time() - started_at), 3)
+            return review
         finally:
             rpc.close()
-        if pending_usage is not None:
-            usage_samples.append(pending_usage)
-        return {
-            "session_id": session_id, "final_text": final_text, "error": error,
-            "actual_provider": actual_provider, "actual_model": actual_model,
-            "settled": settled, "aborted": aborted, "prompt_sent": prompt_sent, "session_invalid": False,
-            "duration_sec": round(max(0.0, time.time() - started_at), 3),
-            "usage_samples": usage_samples,
-        }
+
+    def _record_b2_usage(self, task: dict[str, Any], review: dict[str, Any]) -> None:
+        self._add_role_duration(task, "B2", float(review.get("duration_sec") or 0.0))
+        samples = review.get("usage_samples") or []
+        if samples:
+            for sample in samples:
+                if sample is None:
+                    # 助手回复缺少 usage：不能按 0 计，整角色标未知
+                    self._mark_role_usage_unknown(task, "B2")
+                else:
+                    self._add_role_usage(task, "B2", sample)
+        else:
+            self._mark_role_usage_unknown(task, "B2")
 
     def _run_review_round(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
-        # B2 审查最长 180s：释放 task_lock 执行，同时支持 cancel 停止审查进程
-        self._call_blocking(task, lambda: self._run_review_round_locked(task, project, changes))
-        if self._cancel_requested(task):
-            return
-
-    def _run_review_round_locked(self, task: dict[str, Any], project: Path, changes: dict[str, Any]) -> None:
+        """只把真正阻塞的 B2 进程调用放进 _call_blocking；状态判定与落盘重新持锁后原子执行。"""
         review_skill = h.skill_info(self.cfg.review_skill_path)
         task["review_skill"] = review_skill
         if not (review_skill.get("exists") and review_skill.get("readable") and review_skill.get("sha256")):
@@ -1100,8 +1224,8 @@ class P3Scheduler(Scheduler):
         if not b1_provider or not b1_model:
             self._pause(task, "review_interrupted", "缺少可用的 Provider/模型，无法启动独立审查")
             return
-        review_provider = b1_provider
-        review_model = b1_model
+        review_provider = str(b1_provider)
+        review_model = str(b1_model)
         previous_issues = task.get("current_review_issues")
         before = h.git_snapshot(project)
         b1_session = task.get("session_id")
@@ -1114,18 +1238,19 @@ class P3Scheduler(Scheduler):
         except evidence.EvidenceUnavailable as error:
             self._pause(task, "evidence_unavailable", str(error))
             return
-        review = self._run_review_pi(project, str(review_provider), str(review_model), prompt, forbidden, task=task)
-        self._add_role_duration(task, "B2", float(review.get("duration_sec") or 0.0))
-        samples = review.get("usage_samples") or []
-        if samples:
-            for sample in samples:
-                if sample is None:
-                    # 助手回复缺少 usage：不能按 0 计，整角色标未知
-                    self._mark_role_usage_unknown(task, "B2")
-                else:
-                    self._add_role_usage(task, "B2", sample)
-        else:
-            self._mark_role_usage_unknown(task, "B2")
+        review = self._call_blocking(
+            task, lambda: self._run_review_pi(project, review_provider, review_model, prompt, forbidden, task=task))
+        if self._cancel_requested(task):
+            return
+        # 重新持锁后直接从磁盘重读最新任务，避免把旧内存态（如 reviewing）覆盖到已推进的状态上
+        task = self._load(task["id"]) or task
+        self._finish_review_round(task, project, changes, review, before, b1_session,
+                                  prior_sessions, review_provider, review_model)
+
+    def _finish_review_round(self, task: dict[str, Any], project: Path, changes: dict[str, Any],
+                             review: dict[str, Any], before: dict[str, Any], b1_session: Any,
+                             prior_sessions: set, review_provider: str, review_model: str) -> None:
+        self._record_b2_usage(task, review)
         if self._cancel_requested(task):
             return
         if review.get("skill_invalid"):
@@ -1179,9 +1304,12 @@ class P3Scheduler(Scheduler):
         verdict, issues = h.parse_review_verdict(str(review.get("final_text")))
         record["verdict"] = verdict or "UNPARSEABLE"
         record["issues"] = issues
+        if review.get("format_follow_up"):
+            record["format_follow_up"] = True
         if verdict is None:
             self._save(task)
-            self._pause(task, "review_unparseable_verdict", "审查回复未按严格格式给出唯一 REVIEW_VERDICT")
+            self._pause(task, "review_unparseable_verdict",
+                        "审查回复未按严格格式给出唯一 REVIEW_VERDICT（已自动追问格式一次仍无法解析）")
             return
         if verdict == "CANNOT_VERIFY":
             self._save(task)
@@ -1218,7 +1346,8 @@ class P3Scheduler(Scheduler):
             self._pause(task, "review_no_progress",
                         f"同一问题连续两轮无新证据/无进展（已返工 {task.get('rework_rounds', 0)} 轮）")
             return
-        self._start_rework(task, str(b1_provider), str(b1_model), issues, changes, task.get("verification") or {})
+        self._start_rework(task, review_provider, review_model, issues, changes,
+                           task.get("verification") or {})
 
     def _start_rework(self, task: dict[str, Any], provider: str, model: str, issues: str,
                       changes: dict[str, Any], verification: dict[str, Any]) -> None:
@@ -1268,8 +1397,10 @@ class P3Scheduler(Scheduler):
         if reason == "isolation_recovery_failed":
             self._resolve_approval(task, "revoked", "隔离副本/基线完整性校验失败")
         options: list[dict[str, Any]] = []
-        if reason in ("verification_failed", "verification_isolation_unavailable", "verification_unavailable"):
-            options.append({"id": "retry_verification", "label": "重新执行快验", "description": "在隔离副本重新跑验证。"})
+        if reason in ("verification_failed", "verification_isolation_unavailable", "verification_unavailable",
+                      "verification_missing"):
+            options.append({"id": "retry_verification", "label": "重新执行快验",
+                            "description": "在隔离副本重新跑验证；可在 reply 时传入 verify_command 原地修正命令。"})
         if reason in ("review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
                       "review_session_not_independent"):
             options.append({"id": "retry_review", "label": "重新独立审查", "description": "重新开启全新只读 B2 会话复审。"})
@@ -1298,11 +1429,30 @@ class P3Scheduler(Scheduler):
         self._save(task)
         self._queue_notify_released(task)
 
-    def _handle_decision(self, task: dict[str, Any], answer: str) -> dict[str, Any]:
+    def _handle_decision(self, task: dict[str, Any], answer: str,
+                         verify_command: str | None = None) -> dict[str, Any]:
         decision = task.get("decision") or {}
         options = [opt for opt in decision.get("options", []) if isinstance(opt, dict)]
         ids = {opt.get("id") for opt in options}
         if task.get("p3_enabled") and decision.get("reason") in PAUSE_REASONS:
+            updated_command = False
+            verify_pause = decision.get("reason") in (
+                "verification_failed", "verification_missing", "verification_unavailable")
+            # 仅当 A 未选择其他选项（空或明确 retry_verification）且处于验证暂停时，才应用新的验证命令；
+            # 绝不覆盖 stop_task 等显式选择，空命令也不得破坏原配置。
+            wants_verify = answer in ("", "retry_verification") and "retry_verification" in ids
+            if verify_pause and wants_verify:
+                if isinstance(verify_command, str):
+                    new_command = verify_command.strip()
+                    if not new_command:
+                        task["decision"] = {**decision, "reply_error": "verify_command 不能为空，请提供要执行的验证命令"}
+                        self._save(task)
+                        return self._snapshot(task)
+                    # 原地修正验证命令重跑快验：不取消任务、不丢隔离改动，仍严格走隔离沙箱。
+                    task["verify_command"] = new_command
+                    task["previous_verify_failure"] = None
+                    updated_command = True
+                    answer = "retry_verification"
             if answer not in ids:
                 if answer.startswith("allow_scope_expansion:"):
                     approval_error = self._validate_approval(task, "expand_scope", answer.split(":", 1)[1])
@@ -1322,6 +1472,9 @@ class P3Scheduler(Scheduler):
                 if not self._resume_workspace(task):
                     return self._snapshot(task)
                 task["decision"] = None
+                if updated_command:
+                    task["previous_verify_failure"] = None
+                self._save(task)
                 self._retry_checks(task)
                 return self._snapshot(task)
             if answer.startswith("allow_scope_expansion:"):

@@ -95,6 +95,51 @@ class EvidenceTests(P2TestBase):
         self.assertFalse((self.state_dir / "baselines").exists())
         self.assertNotIn("SYNTHETIC_PRIVATE_VALUE", sched._task_path(snap["task_id"]).read_text())
 
+    def test_sensitive_paths_allow_sample_env_templates(self):
+        for name in (".env", ".env.local", ".env.production", "src/.env.secret"):
+            self.assertTrue(evidence_api.sensitive_path(name), name)
+        for name in (".env.example", ".env.sample", ".env.template", "src/config/.env.example"):
+            self.assertFalse(evidence_api.sensitive_path(name), name)
+        (self.src / ".env.example").write_text("API_KEY=placeholder\n", encoding="utf-8")
+        (self.src / ".env").write_text("API_KEY=real-secret\n", encoding="utf-8")
+        dest = self.tmp / "copy-tpl"
+        h._copy_isolated(self.project, dest)
+        self.assertTrue((dest / "src" / ".env.example").is_file(), "样例模板应进入隔离副本")
+        self.assertFalse((dest / "src" / ".env").exists(), "真实 .env 仍必须排除在隔离副本之外")
+
+    def test_isolated_copy_links_venv_and_node_modules_readonly(self):
+        venv = self.project / ".venv"
+        (venv / "bin").mkdir(parents=True)
+        tool = venv / "bin" / "check"
+        tool.write_text("#!/bin/sh\necho VENV_TOOL_OK\n", encoding="utf-8")
+        tool.chmod(0o755)
+        modules = self.project / "web" / "node_modules"
+        modules.mkdir(parents=True)
+        (modules / "pkg.js").write_text("module.exports = 1\n", encoding="utf-8")
+        dest = self.tmp / "copy-deps"
+        h._copy_isolated(self.project, dest)
+        self.assertTrue((dest / ".venv").is_symlink(), "顶层 .venv 应为只读链接而非复制")
+        self.assertTrue((dest / "web" / "node_modules").is_symlink(), "子目录 node_modules 也应复用")
+        self.assertEqual((dest / ".venv").resolve(), venv.resolve())
+        # 快照 / 改动检测 / 指纹 / manifest 都不把依赖目录算入
+        snapshot = h.git_snapshot(dest)
+        self.assertFalse([p for p in snapshot["entries"] if p.startswith(".venv") or "node_modules" in p])
+        delta = h.git_delta(h.git_snapshot(self.project), snapshot, dest)
+        self.assertFalse([p for p in delta["files"] if p.startswith(".venv") or "node_modules" in p])
+        self.assertTrue(h.ignored_rel(".venv/bin/python"))
+        self.assertTrue(h.ignored_rel("web/node_modules/pkg/index.js"))
+        # 环境变量：临时目录与各工具缓存均落在隔离根内
+        root = self.tmp / "env-root"
+        env = h.isolated_env(root)
+        self.assertTrue(env["TMPDIR"].startswith(str(root)))
+        self.assertTrue(env["PYTHONPYCACHEPREFIX"].startswith(str(root)))
+        for key in ("XDG_CACHE_HOME", "RUFF_CACHE_DIR", "MYPY_CACHE_DIR", "PYTEST_CACHE_DIR",
+                    "PIP_CACHE_DIR", "UV_CACHE_DIR", "NPM_CONFIG_CACHE", "PNPM_STORE_DIR",
+                    "CLANG_MODULE_CACHE_PATH", "SWIFT_MODULECACHE_PATH"):
+            self.assertIn(key, env)
+            self.assertTrue(env[key].startswith(str(root)), f"{key} 应落在隔离根内")
+            self.assertTrue(Path(env[key]).is_dir(), f"{key} 指向目录应已创建")
+
     def test_sensitive_paths_excluded_from_baseline_and_verify_copy(self):
         for name in (".env", ".env.local", "credentials.json", "test.pem"):
             (self.src / name).write_text("SYNTHETIC_PRIVATE_VALUE")

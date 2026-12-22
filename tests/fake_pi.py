@@ -182,8 +182,19 @@ for line in sys.stdin:
                     "provider": provider, "model": model, "stopReason": "stop"}})
                 out({"type": "agent_settled", "aborted": False})
             continue
-        if isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 任务]" in message or (
-                isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and "[Agent Dispatch 返工]" in message):
+        if "第一行必须严格是以下三种之一" in message and isinstance(scenario.get("p3_reviews"), list) and scenario["p3_reviews"]:
+            # B2 格式纠正追问：使用同一会话的下一步预设回复
+            steps = scenario["p3_reviews"]
+            step = steps[next_index("review", len(steps))]
+            text = step.get("text", "REVIEW_VERDICT: PASS")
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
+        if isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and any(
+                marker in message for marker in ("[Agent Dispatch 任务]", "[Agent Dispatch 返工]",
+                                                 "[Agent Dispatch 验证返工]")):
             steps = scenario["p3_b1_steps"]
             step = steps[next_index("b1", len(steps))]
             if step.get("sleep"):

@@ -76,8 +76,14 @@ def scope_allows(allowed_scope: str | list[str] | None, rel_path: str,
     )
 
 
+SENSITIVE_ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
+
+
 def sensitive_path(rel: str) -> bool:
     for name in Path(rel.lower()).parts:
+        # 明确的样例/模板 env（.env.example 等）不是真实凭据，允许参与验证与审查
+        if name.startswith(".env") and name.endswith(SENSITIVE_ENV_TEMPLATE_SUFFIXES):
+            continue
         if (name in {".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".pypirc", "auth.json",
                      "credentials", "credentials.json", "secrets", ".secrets", "id_rsa", "id_ed25519"}
                 or name.startswith((".env", "credentials.", "secrets.", "id_ecdsa"))

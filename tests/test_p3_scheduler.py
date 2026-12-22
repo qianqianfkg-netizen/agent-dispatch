@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +18,7 @@ from test_p2_scheduler import McpClient, P2TestBase
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src" / "agent_dispatch"))
 import p3_helpers as ph
+import p3_scheduler as p3_mod
 from scheduler import SchedulerConfig
 from p3_scheduler import P3Scheduler
 
@@ -185,13 +188,15 @@ class P3SchedulerTests(P2TestBase):
 
     def test_verify_failure_blocks_pass_and_retry_decision_works(self) -> None:
         self.seed_hub("both_available")
+        flag = self.tmp / "allow-verify.flag"
         verify_cmd = (
             "python3 -c \"import pathlib,sys; "
-            "sys.exit(0 if pathlib.Path('allow-verify.flag').exists() else 1)\""
+            f"sys.exit(0 if pathlib.Path('{flag}').exists() else 1)\""
         )
         self.set_scenario({
             "p3_b1_steps": [
                 {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
+                {"write_files": {}, "final_text": "尝试处理但无改动"},
             ],
             "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
         })
@@ -201,10 +206,13 @@ class P3SchedulerTests(P2TestBase):
             snap = self.wait_until(client, snap["task_id"], timeout=15)
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
             self.assertEqual(snap["decision"]["reason"], "verification_failed")
-            self.assertEqual(len(self.fake_starts()), 1, "快验失败不得启动 B2 审查，更不能 PASS 放行")
+            # 自动验证返工累计 1 轮（无代码进展后暂停）；B2 审查未启动，也未被 PASS 放行
+            self.assertEqual(snap["rework_rounds"], 1, snap)
+            self.assertEqual(len(self.fake_starts()), 2, "快验失败不得启动 B2 审查，更不能 PASS 放行")
             self.assertEqual([o["id"] for o in snap["decision"]["options"]], ["retry_verification", "stop_task"])
             # 修复验证条件后选择 retry_verification，应重新快验并进入审查通过
-            (self.project / "allow-verify.flag").write_text("ok", encoding="utf-8")
+            flag.write_text("ok", encoding="utf-8")
+            self.addCleanup(lambda: flag.unlink(missing_ok=True))
             snap = client.call({"action": "reply", "task_id": snap["task_id"], "answer": "retry_verification"})
             snap = self.wait_until(client, snap["task_id"], timeout=15)
             self.assertEqual(snap["status"], "completed", snap)
@@ -416,6 +424,7 @@ class P3SchedulerTests(P2TestBase):
             "p3_b1_steps": [
                 {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"}, "final_text": "修复完成"},
                 {"write_files": {"src/app.py": "def add(a, b):\n    return a - b\n"}, "final_text": "返工恢复原样"},
+                {"write_files": {}, "final_text": "无新改动"},
             ],
             "p3_reviews": [{"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 缺少边界处理"}],
         })
@@ -427,7 +436,8 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(snap["decision"]["reason"], "verification_failed")
             self.assertEqual(len(snap["review_history"]), 1, "返工后无改动/快验失败不得进入复审或完成")
             self.assertNotIn("final_brief", snap)
-            self.assertEqual(len(self.fake_prompts()), 3, "B1 + 审查1 + 返工，不再进入审查2")
+            self.assertEqual(len(self.fake_prompts()), 4,
+                             "B1 + 审查1 + 审查返工 + 无进展的验证返工，不再进入审查2")
         finally:
             client.close()
 
@@ -494,7 +504,8 @@ class P3SchedulerTests(P2TestBase):
             self.assertFalse(polluted.exists(), "验证命令不得通过绝对路径污染真实项目")
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
             self.assertIn(snap["decision"]["reason"], ("verification_failed", "verification_missing"))
-            self.assertEqual(len(self.fake_starts()), 1, "验证失败不得进入审查")
+            self.assertEqual(len(self.fake_starts()), 2, "验证失败只自动返工一次，不进入 B2 审查")
+            self.assertFalse((self.project / "polluted.txt").exists())
         finally:
             client.close()
 
@@ -737,6 +748,81 @@ class P3SchedulerTests(P2TestBase):
         finally:
             client.close()
 
+    def test_workspace_manifest_records_symlinks_and_ignores_dependency_dirs(self) -> None:
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched = P3Scheduler(cfg)
+        sched._watch_stop.set()
+        task = {"id": "manifest-unit", "project": str(self.project), "allowed_scope": "项目目录内"}
+        self.assertIsNone(sched._ensure_workspace(task))
+        workdir = Path(sched._staging[task["id"]]["workdir"])
+        outside = self.tmp / "outside-target.txt"
+        outside.write_text("outside", encoding="utf-8")
+        # 普通目录符号链接（非忽略目录）必须记录；顶层与子目录的 .venv/node_modules 不得进入 manifest
+        os.symlink(str(outside), str(workdir / "src" / "linked.txt"))
+        os.symlink(str(self.tmp), str(workdir / "linked-dir"))
+        os.symlink(str(self.tmp), str(workdir / ".venv"))
+        (workdir / "web" / "node_modules").mkdir(parents=True)
+        (workdir / "web" / "node_modules" / "dep.js").write_text("module.exports=1\n")
+        manifest = sched._workspace_manifest(workdir)
+        self.assertIn("src/linked.txt", manifest)
+        self.assertEqual(manifest["src/linked.txt"]["kind"], "symlink")
+        self.assertIn("linked-dir", manifest)
+        self.assertFalse([p for p in manifest if p.startswith(".venv")], "顶层 .venv 不应进入 manifest")
+        self.assertFalse([p for p in manifest if "node_modules" in p], "子目录 node_modules 不应进入 manifest")
+        # 篡改符号链接目标必须能被指纹发现
+        (workdir / "src" / "linked.txt").unlink()
+        os.symlink(str(workdir / "README.md"), str(workdir / "src" / "linked.txt"))
+        self.assertNotEqual(sched._workspace_manifest(workdir), manifest)
+
+    def test_isolated_verify_uses_venv_and_blocks_project_writes(self) -> None:
+        venv_bin = self.project / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        tool = venv_bin / "check"
+        tool.write_text(
+            "#!/bin/sh\nexec python3 -c \"import pathlib,sys; "
+            "sys.exit(0 if 'fixed' in pathlib.Path('src/app.py').read_text() else 1)\"\n",
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        (self.project / "web" / "node_modules" / "pkg").mkdir(parents=True)
+        (self.project / "web" / "node_modules" / "pkg" / "index.js").write_text("module.exports=1\n")
+        verify_cmd = (
+            ".venv/bin/check && test -f web/node_modules/pkg/index.js "
+            "&& python3 -c \"import pathlib; pathlib.Path('verify-ok.txt').write_text('ok')\""
+        )
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, verify_cmd)
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["verification"]["exit_code"], 0, snap["verification"])
+            # 隔离副本可用 .venv 与 node_modules，但不计入任务改动，也不写回原仓
+            self.assertNotIn("web/node_modules/pkg/index.js", snap["changes"]["files"])
+            self.assertFalse((self.project / "verify-ok.txt").exists(), "隔离验证产物不得污染原仓")
+            self.assertTrue((self.project / ".venv").is_dir(), "原仓 .venv 必须保持真实目录")
+            self.assertFalse((self.project / ".venv").is_symlink())
+            self.assertEqual((self.project / "src" / "app.py").read_text(encoding="utf-8"),
+                             "def add(a, b):\n    return a + b  # fixed\n")
+        finally:
+            client.close()
+        # 验证脚本尝试写原仓 .venv 与原仓文件时必须被沙箱拦住
+        evil = self.project / ".venv" / "evil.txt"
+        res = ph.run_verify(self.project, f"python3 -c \"import pathlib; pathlib.Path(r'{evil}').write_text('bad')\"")
+        self.assertEqual(res["status"], "failed", res)
+        self.assertFalse(evil.exists(), "不得写入原仓 .venv")
+        polluted = self.project / "polluted2.txt"
+        res2 = ph.run_verify(self.project, f"python3 -c \"import pathlib; pathlib.Path(r'{polluted}').write_text('bad')\"")
+        self.assertEqual(res2["status"], "failed", res2)
+        self.assertFalse(polluted.exists(), "不得写入原仓")
+
     def test_verify_statuses_and_no_silent_degradation(self) -> None:
         # 直接验证状态区分与隔离缺失不降级
         from unittest import mock
@@ -794,7 +880,8 @@ class P3SchedulerTests(P2TestBase):
     def test_no_changes_with_configured_verify_failure_cannot_complete(self) -> None:
         self.seed_hub("both_available")
         self.set_scenario({
-            "p3_b1_steps": [{"write_files": {}, "final_text": "调研结论：无需改代码"}],
+            "p3_b1_steps": [{"write_files": {}, "final_text": "调研结论：无需改代码"},
+                             {"write_files": {}, "final_text": "再次确认：确实无需改代码"}],
             "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
         })
         client = McpClient(self.env, self.state_dir, self.config_path)
@@ -808,7 +895,7 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
             self.assertEqual(snap["decision"]["reason"], "verification_failed")
             self.assertNotIn("final_brief", snap)
-            self.assertEqual(len(self.fake_starts()), 1, "无改动但快验失败不得进入审查/完成")
+            self.assertEqual(len(self.fake_starts()), 2, "无改动但快验失败只自动返工一次，不进入审查/完成")
         finally:
             client.close()
 
@@ -968,6 +1055,345 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(snap["decision"]["reason"], "review_skill_missing")
             self.assertEqual(len(self.fake_starts()), 1, "仅 B1；审查执行器不得启动")
             self.assertFalse(any(item.get("role") == "b2" for item in snap.get("skills_loaded") or []))
+        finally:
+            client.close()
+
+    def test_review_pass_not_reverted_by_concurrent_cleanup_and_polling(self) -> None:
+        """审查 PASS 后清理隔离副本很慢时，并发 wait/get 不得把状态回退成 reviewing 或报隔离副本缺失。"""
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched = P3Scheduler(cfg)
+        sched._watch_stop.set()
+        real_rmtree = p3_mod.shutil.rmtree
+        calls = [0]
+        calls_lock = threading.Lock()
+        window_queries: list[int] = []
+        cleanup_entered = threading.Event()
+
+        def slow_rmtree(path, *args, **kwargs):
+            cleanup_entered.set()
+            with calls_lock:
+                before = calls[0]
+            time.sleep(0.25)  # 模拟大体积依赖目录清理耗时 100-300ms
+            with calls_lock:
+                window_queries.append(calls[0] - before)
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.env, clear=False), \
+                mock.patch.object(p3_mod.shutil, "rmtree", side_effect=slow_rmtree):
+            snap = sched.dispatch({
+                "project": str(self.project), "user_request": "修复 add",
+                "acceptance": ["src/app.py 返回 a+b"], "task_type": "bugfix",
+                "model": "deepseek-v4.1-flash", "verify_command": "true",
+            })
+            tid = snap["task_id"]
+            seen: list[str] = []
+            errors: list[BaseException] = []
+            stop = threading.Event()
+
+            def poll(kind: str) -> None:
+                while not stop.is_set():
+                    with calls_lock:
+                        calls[0] += 1
+                    try:
+                        got = sched.wait(tid, 0.2) if kind == "wait" else sched.get(tid)
+                        seen.append(str(got.get("status")))
+                        if (got.get("decision") or {}).get("reason") == "isolation_recovery_failed":
+                            seen.append("ISOLATION_RECOVERY_FAILED")
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+                    time.sleep(0.02)
+
+            # 不提前 wait：由并发线程（wait + get）驱动任务跑完，确保它们真正落在清理窗口内
+            workers = [threading.Thread(target=poll, args=(kind,), daemon=True)
+                       for kind in ("wait", "get", "wait", "get")]
+            for worker in workers:
+                worker.start()
+            self.assertTrue(cleanup_entered.wait(20), "未进入隔离副本清理窗口")
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                disk_now = sched._load_disk(tid) or {}
+                if disk_now.get("status") == "completed":
+                    break
+                time.sleep(0.02)
+            time.sleep(0.3)
+            stop.set()
+            for worker in workers:
+                worker.join(5)
+            final = sched.get(tid)
+        self.assertFalse(errors, errors)
+        self.assertTrue(window_queries, "slow_rmtree 未被调用，未测到并发清理窗口")
+        self.assertGreater(max(window_queries), 0,
+                           "清理窗口内没有任何并发 wait/get 查询，未验证并发竞争")
+        self.assertEqual(final["status"], "completed", final)
+        self.assertEqual(final["review_verdict"], "PASS")
+        self.assertNotIn("ISOLATION_RECOVERY_FAILED", seen)
+        self.assertIn("completed", seen)
+        disk = json.loads((self.state_dir / f"{tid}.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["status"], "completed")
+        self.assertEqual(disk["review_verdict"], "PASS")
+        self.assertFalse((self.state_dir / "work" / tid).exists(), "终态落盘后才清理隔离副本")
+
+    def test_verify_failure_auto_rework_then_passes(self) -> None:
+        self.seed_hub("both_available")
+        verify_cmd = (
+            "python3 -c \"import pathlib,sys; "
+            "sys.exit(0 if 'fixed' in pathlib.Path('src/app.py').read_text() else 1)\""
+        )
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a - b\n"}, "final_text": "首轮未修好"},
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "按验证输出修复并自测通过"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, verify_cmd)
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            self.assertEqual(snap["verification"]["exit_code"], 0)
+            self.assertEqual(snap["rework_rounds"], 1, "自动验证返工复用既有返工计数")
+            kinds = [item.get("kind") for item in snap["rework_history"]]
+            self.assertEqual(kinds, ["verification"])
+            prompts = self.fake_prompts()
+            self.assertTrue(any("[Agent Dispatch 验证返工]" in p["message"] for p in prompts))
+            self.assertEqual(all(p["session"] == snap["session_id"] for p in prompts[:2]), True,
+                             "验证返工必须回到 B1 原会话")
+        finally:
+            client.close()
+
+    def test_reply_with_corrected_verify_command_reruns_in_place(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+                {"write_files": {}, "final_text": "无改动"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash",
+                "verify_command": "exit 9",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "verification_failed", snap)
+            self.assertEqual(snap["verification"]["exit_code"], 9)
+            starts_before = len(self.fake_starts())
+            # 不取消任务、不丢隔离改动，仅原地修正验证命令重跑快验
+            snap = client.call({"action": "reply", "task_id": snap["task_id"],
+                               "answer": "retry_verification", "verify_command": "true"})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual((snap.get("final_brief") or {}).get("verification", {}).get("command"), "true")
+            self.assertEqual(snap["verification"]["exit_code"], 0)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            b1_starts = [s for s in self.fake_starts() if "--tools" not in s["argv"]]
+            self.assertEqual(len(b1_starts), 2, "修正验证命令后直接重跑快验，不再额外启动 B1")
+            self.assertEqual(snap["rework_rounds"], 1, "不得额外增加返工轮次")
+        finally:
+            client.close()
+
+    def test_stop_task_with_verify_command_still_cancels(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+                {"write_files": {}, "final_text": "无改动"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash",
+                "verify_command": "exit 9",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "verification_failed", snap)
+            # 显式选择 stop_task 时，即使同时带了 verify_command，也必须按取消处理
+            snap = client.call({"action": "reply", "task_id": snap["task_id"],
+                               "answer": "stop_task", "verify_command": "true"})
+            self.assertEqual(snap["status"], "cancelled", snap)
+            disk = json.loads((self.state_dir / f"{snap['task_id']}.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk["status"], "cancelled")
+            self.assertEqual(disk.get("verify_command"), "exit 9",
+                             "未选 retry_verification 时不得改写原验证命令")
+            self.assertNotIn("final_brief", snap)
+        finally:
+            client.close()
+
+    def test_blank_verify_command_is_rejected_without_corrupting_config(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+                {"write_files": {}, "final_text": "无改动"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "修复 add", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "bugfix", "model": "deepseek-v4.1-flash",
+                "verify_command": "exit 9",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "verification_failed", snap)
+            got = client.call({"action": "reply", "task_id": snap["task_id"],
+                               "answer": "retry_verification", "verify_command": "   "})
+            self.assertEqual(got["status"], "blocked_needs_decision", got)
+            self.assertIn("verify_command 不能为空", got["decision"].get("reply_error", ""))
+            disk = json.loads((self.state_dir / f"{snap['task_id']}.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk.get("verify_command"), "exit 9", "空白命令不得把原配置改写成 None")
+            self.assertEqual(disk["decision"]["reason"], "verification_failed")
+            # 仍可用合法新命令恢复
+            snap = client.call({"action": "reply", "task_id": snap["task_id"],
+                               "answer": "retry_verification", "verify_command": "true"})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+        finally:
+            client.close()
+
+    def test_verify_rework_abort_keeps_terminal_state(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+                {"write_files": {}, "final_text": "无改动"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        sched = P3Scheduler(cfg)
+        sched._watch_stop.set()
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            snap = sched.dispatch({
+                "project": str(self.project), "user_request": "修复 add",
+                "acceptance": ["src/app.py 返回 a+b"], "task_type": "bugfix",
+                "model": "deepseek-v4.1-flash", "verify_command": "exit 9",
+            })
+            tid = snap["task_id"]
+            paused = sched.wait(tid, 15)
+            self.assertEqual(paused["decision"]["reason"], "verification_failed", paused)
+            # 模拟返工启动阶段自行判定隔离副本损坏并暂停（isolation_recovery_failed）
+            task = sched._load(tid)
+            assert task is not None
+            task["previous_verify_failure"] = None
+            task["rework_rounds"] = 0
+            task["status"] = "blocked_needs_decision"
+
+            def fail_start(_task, _verification, _changes):
+                _task["status"] = "blocked_needs_decision"
+                _task["p3_stage"] = "paused"
+                _task["decision"] = {"reason": "isolation_recovery_failed", "detail": "副本损坏",
+                                    "locked": False, "skipped": [],
+                                    "options": [{"id": "stop_task", "label": "停止并交 A 处理"}]}
+                return False
+
+            with mock.patch.object(sched, "_start_verify_rework", side_effect=fail_start):
+                sched._handle_verify_failure(task, {"status": "failed", "exit_code": 9, "output": "boom",
+                                                    "command": "exit 9"}, {"files": ["src/app.py"]})
+            self.assertEqual(task["decision"]["reason"], "isolation_recovery_failed",
+                             "返工启动失败后的暂停/终态不得被 verification_failed 覆盖")
+            self.assertNotEqual(task["status"], "completed")
+            self.assertNotIn("final_brief", task)
+
+    def test_missing_verify_paused_can_supply_verify_command(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "")
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "verification_missing", snap)
+            self.assertIn("retry_verification", [o["id"] for o in snap["decision"]["options"]])
+            snap = client.call({"action": "reply", "task_id": snap["task_id"],
+                               "answer": "retry_verification", "verify_command": "true"})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            self.assertEqual(snap["verification"]["exit_code"], 0)
+        finally:
+            client.close()
+
+    def test_review_format_follow_up_recovers_once(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [
+                {"text": "**REVIEW_VERDICT: PASS**\n格式不规范"},
+                {"text": "REVIEW_VERDICT: PASS\n格式已纠正"},
+            ],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            history = snap["review_history"][-1]
+            self.assertTrue(history.get("format_follow_up"), "应记录已自动追问格式")
+            review_starts = [s for s in self.fake_starts() if "--tools" in s["argv"]]
+            self.assertEqual(len(review_starts), 1,
+                             "格式追问必须复用同一个只读 B2 会话，不新开审查会话")
+            prompts = [p["message"] for p in self.fake_prompts()]
+            self.assertTrue(any("第一行必须严格是以下三种之一" in msg for msg in prompts))
+        finally:
+            client.close()
+
+    def test_review_format_follow_up_still_unparseable_pauses(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [
+                {"text": "**REVIEW_VERDICT: PASS**\n格式不规范"},
+                {"text": "REVIEW_VERDICT: PASS\nREVIEW_VERDICT: NEEDS_CHANGES\n冲突"},
+            ],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "review_unparseable_verdict")
+            self.assertEqual(snap["review_history"][-1]["verdict"], "UNPARSEABLE")
+            review_starts = [s for s in self.fake_starts() if "--tools" in s["argv"]]
+            self.assertEqual(len(review_starts), 1, "不得反复追问或猜结论")
+            self.assertNotIn("final_brief", snap)
         finally:
             client.close()
 

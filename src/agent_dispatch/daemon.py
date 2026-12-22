@@ -102,8 +102,12 @@ def _dispatch_action(scheduler: Scheduler, action: str, args: dict) -> object:
     if action == "wait":
         return scheduler.wait(str(args.get("task_id") or ""), float(args.get("timeout_sec") or 30))
     if action == "reply":
+        verify_command = args.get("verify_command")
+        if verify_command is not None and not isinstance(verify_command, str):
+            raise ValueError("verify_command 必须是字符串")
         return scheduler.reply(str(args.get("task_id") or ""), str(args.get("answer") or ""),
-                               controller=controller, takeover=bool(args.get("takeover")))
+                               controller=controller, takeover=bool(args.get("takeover")),
+                               verify_command=verify_command)
     if action == "get":
         return scheduler.get(str(args.get("task_id") or ""))
     if action == "cancel":

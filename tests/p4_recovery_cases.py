@@ -63,9 +63,21 @@ class RecoveryCases:
                 [{"behavior": "exit_no_settle"}, {"text": "REVIEW_VERDICT: PASS"}])
             tid = snap["task_id"]
             paused = client.call({"action": "reply", "task_id": tid, "answer": approval})
-            self.assertEqual(paused["decision"]["reason"], "review_interrupted" if reviewing else "verification_failed")
-            if not reviewing:
+            if reviewing:
+                self.assertEqual(paused["decision"]["reason"], "review_interrupted")
+            else:
+                # 快验失败先自动送回 B1 原会话返工一轮；无新进展后自动暂停交 A 决策
                 self.assertEqual(paused["verification"]["exit_code"], 7)
+                paused = self.wait_until(client, tid, timeout=15)
+                self.assertEqual(paused["decision"]["reason"], "verification_failed", paused)
+                self.assertEqual(paused["verification"]["exit_code"], 7)
+                # 后续重试阶段的验证返工也只能产出无新改动，不得重写项目文件
+                scenario = json.loads(self.fake_scenario.read_text(encoding="utf-8"))
+                scenario["p3_b1_steps"] = [
+                    {"write_files": {"README.md": "# out of scope\n"}, "final_text": "无新改动"},
+                    {"write_files": {}, "final_text": "仍无新改动"},
+                ]
+                self.set_scenario(scenario)
         finally:
             client.close()
         target = self.project / "src/app.py"
@@ -97,6 +109,9 @@ class RecoveryCases:
                 allow = next(opt["id"] for opt in result["decision"]["options"] if opt.get("approval_id"))
                 result = client.call({"action": "reply", "task_id": tid, "answer": allow})
                 self.assertEqual((self.project / "extra.txt").read_text(), "user file")
+                if not reviewing:
+                    # 快验仍失败：先自动返工一轮，无进展后再暂停交 A
+                    result = self.wait_until(client, tid, timeout=15)
             self.assertTrue(target.is_file())
             self.assertEqual(target.read_bytes(), original)
             self.assertEqual(target.stat().st_mtime_ns, before, "重试不得重写相同内容")
@@ -106,7 +121,7 @@ class RecoveryCases:
             elif damage in ("missing", "changed", "lost_tracking"):
                 self.assertEqual(result["decision"]["reason"], "isolation_recovery_failed")
                 self.assertNotIn("final_brief", result)
-                self.assertEqual(len(self.fake_starts()), 2 if reviewing else 1)
+                self.assertEqual(len(self.fake_starts()), 2)
             elif reviewing:
                 self.assertEqual(result["review_verdict"], "PASS")
             else:

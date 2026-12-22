@@ -407,9 +407,19 @@ class Scheduler:
                     stats["completed_at"] = _now()
                     accepted = stats.get("accepted_at") or task.get("created_at") or time.time()
                     stats["durations"]["total_sec"] = round(max(0.0, time.time() - float(accepted)), 3)
-                # 其他进程已取消：禁止旧进程覆盖 cancelled 状态
+                disk_path = self._task_path(task["id"])
                 disk = self._load_disk(task["id"])
-                if disk is not None and disk.get("status") == "cancelled" and task.get("status") != "cancelled":
+                # 终端状态（completed/failed/cancelled）一旦落盘不得被旧的 running/reviewing 覆盖：
+                # 旧进程/旧内存副本晚到时必须让位，而不是回滚终态。
+                if (disk is not None and self._is_terminal_status(disk.get("status"))
+                        and not self._is_terminal_status(task.get("status"))):
+                    task.clear()
+                    task.update(disk)
+                    with self._registry_lock:
+                        self._active_tasks[task["id"]] = task
+                    return False
+                if (disk is not None and disk.get("status") == "cancelled"
+                        and task.get("status") != "cancelled"):
                     task.clear()
                     task.update(disk)
                     with self._registry_lock:
@@ -418,11 +428,14 @@ class Scheduler:
                 with self._registry_lock:
                     self._active_tasks[task["id"]] = task
                 task["updated_at"] = _now()
-                path = self._task_path(task["id"])
-                tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp = disk_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
                 tmp.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(tmp, path)
+                os.replace(tmp, disk_path)
                 return True
+
+    @staticmethod
+    def _is_terminal_status(status: Any) -> bool:
+        return status in TERMINAL_STATUSES
 
     def _load_disk(self, task_id: str) -> dict[str, Any] | None:
         path = self._task_path(task_id)
@@ -445,8 +458,13 @@ class Scheduler:
                     self._active_tasks[task_id] = disk
                 return disk
             if active is not disk:
-                active.clear()
-                active.update(disk)
+                # 不得用磁盘旧状态（如 reviewing）回退正在推进或已终态的内存状态。
+                if self._is_terminal_status(active.get("status")):
+                    return active
+                if (self._is_terminal_status(disk.get("status"))
+                        or float(disk.get("updated_at") or 0) >= float(active.get("updated_at") or 0)):
+                    active.clear()
+                    active.update(disk)
             return active
 
     @staticmethod
@@ -1650,11 +1668,12 @@ class Scheduler:
             return fn()
         finally:
             self._unregister_blocker(task_id, blocker)
-            self._unmark_in_flight(task_id)
+            # 必须先恢复 task_lock 才清 in_flight 计数，避免出现无锁且不可重入的短暂窗口
             if saved_depth is not None:
                 lock._acquire_restore(saved_depth)
             else:  # pragma: no cover
                 lock.acquire()
+            self._unmark_in_flight(task_id)
 
     def _set_blocker_proc(self, task_id: str, proc) -> None:
         with self._registry_lock:
@@ -1688,6 +1707,9 @@ class Scheduler:
                 if done_rpc is not None:
                     done_rpc.close()
                 self._release_write_lock(task)
+                # 标记本轮结算已被消费，避免同一轮被二次重入 _handle_success
+                rt["settled"] = False
+                rt["process_exited"] = False
                 if self._handle_success(task, rt):
                     return
                 # 只有 settled、未中止、有非空最终回复且实际模型校验通过才算完成
@@ -1828,8 +1850,9 @@ class Scheduler:
         if snap.get("status") == "waiting_question" and task.get("question_at") is not None:
             snap["question_at"] = task.get("question_at")
         queued = self._is_queued_task(task)
-        if timed_out_flag and not attention and (snap.get("status") == "running" or queued):
-            # 超时且任务仍活跃（运行/排队）：精简快照省 Token；完整数据可随时 get
+        if (timed_out_flag and not attention
+                and (snap.get("status") in ("running", "reviewing", "switching") or queued)):
+            # 超时且任务仍活跃（运行/审查/切换/排队）：精简快照省 Token；完整数据可随时 get
             compact: dict[str, Any] = {}
             for key in COMPACT_SNAPSHOT_FIELDS:
                 if key == "compact":
@@ -1895,13 +1918,14 @@ class Scheduler:
         }
 
     def reply(self, task_id: str, answer: str, controller: str | None = None,
-              takeover: bool = False) -> dict[str, Any]:
+              takeover: bool = False, verify_command: str | None = None) -> dict[str, Any]:
         controller = str(controller or "local")
         with self._lock_for(task_id):
-            return self._reply_locked(task_id, answer, controller=controller, takeover=takeover)
+            return self._reply_locked(task_id, answer, controller=controller, takeover=takeover,
+                                      verify_command=verify_command)
 
     def _reply_locked(self, task_id: str, answer: str, controller: str = "local",
-                      takeover: bool = False) -> dict[str, Any]:
+                      takeover: bool = False, verify_command: str | None = None) -> dict[str, Any]:
         task = self._load(task_id)
         if task is None:
             return {"task_id": task_id, "status": "not_found", "error": "unknown task_id"}
@@ -1958,10 +1982,11 @@ class Scheduler:
             self._drive(task)
             return self._snapshot(task)
         if task["status"] == "blocked_needs_decision":
-            return self._handle_decision(task, str(answer))
+            return self._handle_decision(task, str(answer), verify_command=verify_command)
         return self._reply_rejected(task_id, task)
 
-    def _handle_decision(self, task: dict[str, Any], answer: str) -> dict[str, Any]:
+    def _handle_decision(self, task: dict[str, Any], answer: str,
+                         verify_command: str | None = None) -> dict[str, Any]:
         decision = task.get("decision") or {}
         options = [opt for opt in decision.get("options", []) if isinstance(opt, dict)]
         ids = {opt.get("id") for opt in options}
