@@ -16,11 +16,13 @@ from typing import Any
 
 if __package__:
     from . import p3_helpers as h, p3_evidence as evidence
-    from .scheduler import PiRpc, Scheduler, SchedulerConfig, _now
+    from . import failover as fo
+    from .scheduler import PiRpc, Scheduler, SchedulerConfig, HUB_PROVIDERS, _compose_continuation, _now
 else:
     import p3_helpers as h
     import p3_evidence as evidence
-    from scheduler import PiRpc, Scheduler, SchedulerConfig, _now
+    import failover as fo
+    from scheduler import PiRpc, Scheduler, SchedulerConfig, HUB_PROVIDERS, _compose_continuation, _now
 
 BUGFIX_TYPES = {"bugfix", "bug_fix", "bug"}
 REVIEW_TIMEOUT_SEC = 180.0
@@ -636,12 +638,38 @@ class P3Scheduler(Scheduler):
         except Exception:
             return ""
 
+    def _capture_pending_manifest(self, task: dict[str, Any]) -> None:
+        """保存当前隔离工作副本指纹，供暂停后完整性校验与安全续接使用。"""
+        staging = self._staging.get(task["id"])
+        if staging is None:
+            return
+        workdir = Path(staging["workdir"])
+        if not workdir.is_dir():
+            return
+        staging["pending_manifest"] = self._workspace_manifest(workdir)
+        self._persist_staging(task, staging)
+
+    def _capture_pause_state(self, task: dict[str, Any], reason: str) -> None:
+        if task.get("p3_enabled") and task.get("p3_stage") not in (None, "paused"):
+            if not task.get("paused_from_stage"):
+                task["paused_from_stage"] = task.get("p3_stage")
+        if reason != "isolation_recovery_failed":
+            self._capture_pending_manifest(task)
+
+    def _finish_failure(self, task: dict[str, Any], kind: str) -> None:
+        # 渠道故障/暂停前先保存隔离副本指纹，避免续接时因缺少指纹被误判完整性失败。
+        if task.get("p3_enabled") and kind not in ("cancelled", "model_mismatch", "session_mismatch"):
+            self._capture_pending_manifest(task)
+        super()._finish_failure(task, kind)
+
     def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
         if not task.get("p3_enabled") or task.get("p3_finalized"):
             return False
         bounded = self._bounded_result_text(task, "result", rt["final_text"])
         task["result"] = bounded
         task["b1_result"] = bounded
+        task["development_provider"] = task.get("actual_provider") or task.get("current_provider")
+        task["development_model"] = task.get("actual_model") or task.get("current_model")
         # 只有执行器真正完成一轮后才能更新指纹。审批、快验、审查都沿用这一份。
         staging = self._staging.get(task["id"])
         if staging is None or not Path(staging["workdir"]).is_dir():
@@ -1117,6 +1145,10 @@ class P3Scheduler(Scheduler):
                             turn["final_text"] = "".join(parts)
                         if msg.get("stopReason") == "error":
                             turn["error"] = msg.get("errorMessage") or "assistant error"
+                        else:
+                            # 先断连/自动重试后最终正常 stop：清除前一次错误，保留有效结果；
+                            # 最终仍为 error 时会重新写入，取消/模型不符由其它分支单独判断。
+                            turn["error"] = None
                         usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else rec.get("usage")
                         if not isinstance(usage, dict):
                             usage = pending_usage
@@ -1238,19 +1270,138 @@ class P3Scheduler(Scheduler):
         except evidence.EvidenceUnavailable as error:
             self._pause(task, "evidence_unavailable", str(error))
             return
-        review = self._call_blocking(
-            task, lambda: self._run_review_pi(project, review_provider, review_model, prompt, forbidden, task=task))
+        # 独立只读审查也能自动换同款渠道（保持与开发隔离，不复用 B1 会话）；每家仅一次不循环。
+        reviewed = self._run_review_with_failover(task, project, prompt, forbidden,
+                                                  review_provider, review_model)
         if self._cancel_requested(task):
+            return
+        review = reviewed["review"]
+        review_provider = reviewed["provider"]
+        review_model = reviewed["model"]
+        if reviewed.get("exhausted"):
+            skipped = list(reviewed.get("skipped") or [])
+            decision = self._decision(task, skipped, "review_interrupted", locked=bool(task.get("locked_provider")))
+            decision["detail"] = reviewed.get("detail") or "审查渠道均不可用"
+            opts = decision.setdefault("options", [])
+            if not any(isinstance(o, dict) and o.get("id") == "retry_review" for o in opts):
+                opts.insert(0, {"id": "retry_review", "label": "重新独立审查",
+                                "description": "重新开启全新只读 B2 会话复审。"})
+            if not any(isinstance(o, dict) and o.get("id") == "stop_task" for o in opts):
+                opts.append({"id": "stop_task", "label": "停止并交 A 处理",
+                             "description": "暂停自动流程，由 A 判断下一步。"})
+            self._save(task)
+            self._pause(task, "review_interrupted", decision["detail"], decision_override=decision)
             return
         # 重新持锁后直接从磁盘重读最新任务，避免把旧内存态（如 reviewing）覆盖到已推进的状态上
         task = self._load(task["id"]) or task
         self._finish_review_round(task, project, changes, review, before, b1_session,
                                   prior_sessions, review_provider, review_model)
 
+    def _locked_canonical(self, task: dict[str, Any]) -> str:
+        return str((task.get("model_resolution") or {}).get("canonical") or
+                   task.get("actual_model") or task.get("current_model") or "")
+
+    def _review_model_for(self, task: dict[str, Any], provider: str) -> str | None:
+        """审查必须与开发同款锁定模型：精确同款或已核实可信等价映射。"""
+        canonical = self._locked_canonical(task)
+        if not canonical:
+            return None
+        channel_model, _match = self._channel_model(provider, canonical)
+        return channel_model
+
+    def _review_provider_allowed(self, task: dict[str, Any], provider: str, model: str) -> bool:
+        if provider not in set(self.cfg.paid_providers or []):
+            return True
+        return fo.has_valid_paid_approval(task, provider, self._locked_canonical(task), model)
+
+    def _review_order(self, task: dict[str, Any], start_provider: str) -> list[str]:
+        # 审查阶段独立计量：不复用 B1/返工阶段的 tried，允许审查重新尝试同款渠道；
+        # 同一审查轮内由 _run_review_with_failover 的 tries 保证每家仅一次。
+        plan_providers = [str(entry[0]) for entry in (task.get("provider_plan") or [])
+                          if isinstance(entry, (list, tuple)) and entry]
+        entries, _ = self._candidate_entries(task)
+        order = list(plan_providers)
+        for entry in entries:
+            if str(entry[0]) not in order:
+                order.append(str(entry[0]))
+        return [provider for provider in order if provider != start_provider]
+
+    def _run_review_with_failover(self, task: dict[str, Any], project: Path, prompt: str,
+                                  forbidden: set[str], start_provider: str, start_model: str) -> dict[str, Any]:
+        provider = start_provider
+        model = start_model
+        tried: list[str] = []
+        skipped: list[dict[str, Any]] = []
+        last_review: dict[str, Any] = {}
+        while True:
+            if self._cancel_requested(task):
+                return {"review": last_review or {}, "provider": provider, "model": model,
+                        "exhausted": False, "skipped": skipped}
+            if not self._review_provider_allowed(task, provider, model):
+                skipped.append({"provider": provider, "reason": "paid_approval_required", "model": model})
+                return {"review": last_review, "provider": provider, "model": model, "exhausted": True,
+                        "skipped": skipped,
+                        "detail": f"付费渠道 {provider}/{model} 需要当前任务+渠道+准确版本审批，已停止等待 A 决策"}
+            review = self._call_blocking(
+                task, lambda p=provider, m=model: self._run_review_pi(project, p, m, prompt, forbidden, task=task))
+            # 每次审查尝试（含失败/被切换的）都计入 B2 统计，最终成功不重复记录。
+            self._record_b2_usage(task, review)
+            last_review = review
+            if self._cancel_requested(task):
+                return {"review": review, "provider": provider, "model": model,
+                        "exhausted": False, "skipped": skipped}
+            switchable, kind = fo.review_channel_failure(review)
+            should_switch = (switchable and not task.get("locked_provider")
+                             and not self._cancel_requested(task))
+            if not should_switch:
+                return {"review": review, "provider": provider, "model": model,
+                        "exhausted": False, "skipped": skipped}
+            tried.append(provider)
+            skipped.append({"provider": provider, "reason": kind})
+            candidates = [p for p in self._review_order(task, provider) if p not in tried]
+            nxt = None
+            for candidate in candidates:
+                candidate_model = self._review_model_for(task, candidate)
+                if not candidate_model:
+                    skipped.append({"provider": candidate, "reason": "not_authorized_or_model_missing"})
+                    continue
+                if not self._review_provider_allowed(task, candidate, candidate_model):
+                    skipped.append({"provider": candidate, "reason": "paid_approval_required",
+                                    "model": candidate_model})
+                    continue
+                if candidate in HUB_PROVIDERS:
+                    hub = self._hub_query(candidate, candidate_model)
+                    if hub.get("status") == "unavailable":
+                        skipped.append({"provider": candidate, "reason": "pool_unavailable",
+                                        **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")}
+                                           if hub.get("earliestRetryAtMs") else {})})
+                        continue
+                nxt = (candidate, candidate_model)
+                break
+            if nxt is None:
+                task["switch_trail"].append({
+                    "from_provider": provider, "to_provider": None, "model": model,
+                    "reason": kind, "at": _now(), "phase": "review", "status": "exhausted",
+                })
+                self._save(task)
+                return {"review": review, "provider": provider, "model": model, "exhausted": True,
+                        "skipped": skipped,
+                        "detail": f"审查渠道均不可用或需授权（{kind}），已停止等待 A 决策"}
+            new_provider, new_model = nxt
+            task["switch_trail"].append({
+                "from_provider": provider, "to_provider": new_provider, "model": new_model,
+                "reason": kind, "at": _now(), "phase": "review", "status": "started",
+            })
+            task["current_provider"] = new_provider
+            task["current_model"] = new_model
+            self._save(task)
+            provider, model = new_provider, new_model
+
     def _finish_review_round(self, task: dict[str, Any], project: Path, changes: dict[str, Any],
                              review: dict[str, Any], before: dict[str, Any], b1_session: Any,
                              prior_sessions: set, review_provider: str, review_model: str) -> None:
-        self._record_b2_usage(task, review)
+        task["final_review_provider"] = review.get("actual_provider") or review_provider
+        task["final_review_model"] = review.get("actual_model") or review_model
         if self._cancel_requested(task):
             return
         if review.get("skill_invalid"):
@@ -1390,35 +1541,49 @@ class P3Scheduler(Scheduler):
         })
         self._save(task)
 
-    def _pause(self, task: dict[str, Any], reason: str, detail: str, extra: dict[str, Any] | None = None) -> None:
+    def _pause(self, task: dict[str, Any], reason: str, detail: str,
+               extra: dict[str, Any] | None = None,
+               decision_override: dict[str, Any] | None = None) -> None:
+        self._capture_pause_state(task, reason)
         task["status"] = "blocked_needs_decision"
         task["p3_stage"] = "paused"
         task["current_step"] = "blocked_needs_decision"
         if reason == "isolation_recovery_failed":
             self._resolve_approval(task, "revoked", "隔离副本/基线完整性校验失败")
-        options: list[dict[str, Any]] = []
-        if reason in ("verification_failed", "verification_isolation_unavailable", "verification_unavailable",
-                      "verification_missing"):
-            options.append({"id": "retry_verification", "label": "重新执行快验",
-                            "description": "在隔离副本重新跑验证；可在 reply 时传入 verify_command 原地修正命令。"})
-        if reason in ("review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
-                      "review_session_not_independent"):
-            options.append({"id": "retry_review", "label": "重新独立审查", "description": "重新开启全新只读 B2 会话复审。"})
-        if reason == "review_no_progress" and not task.get("continue_rework_used"):
-            options.append({"id": "continue_rework", "label": "继续让 B1 返工", "description": "仅允许额外一轮返工与复审。"})
         approval = None
-        if reason == "scope_expansion_required":
-            scope = task.get("out_of_scope") or (extra or {}).get("out_of_scope") or []
-            approval = self._create_approval(
-                task, "expand_scope", scope,
-                risk="批准后允许修改允许范围外的文件并继续快验与独立审查",
-                consequence_if_denied="保持暂停，不执行快验/审查，也不修改范围外文件",
-            )
-            options.append({"id": f"allow_scope_expansion:{approval['approval_id']}",
-                            "label": "允许扩大允许范围", "approval_id": approval["approval_id"],
-                            "description": "批准本次越界文件并继续验证与审查。"})
-        options.append({"id": "stop_task", "label": "停止并交 A 处理", "description": "暂停自动流程，由 A 判断下一步。"})
-        decision = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
+        if decision_override is not None:
+            decision = dict(decision_override)
+            decision["reason"] = reason
+            decision["detail"] = detail
+            options = [opt for opt in (decision.get("options") or []) if isinstance(opt, dict)]
+        else:
+            options = []
+            if reason in ("verification_failed", "verification_isolation_unavailable", "verification_unavailable",
+                          "verification_missing"):
+                options.append({"id": "retry_verification", "label": "重新执行快验",
+                                "description": "在隔离副本重新跑验证；可在 reply 时传入 verify_command 原地修正命令。"})
+            if reason in ("review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
+                          "review_session_not_independent"):
+                options.append({"id": "retry_review", "label": "重新独立审查", "description": "重新开启全新只读 B2 会话复审。"})
+            if reason == "review_no_progress" and not task.get("continue_rework_used"):
+                options.append({"id": "continue_rework", "label": "继续让 B1 返工", "description": "仅允许额外一轮返工与复审。"})
+            if reason == "scope_expansion_required":
+                scope = task.get("out_of_scope") or (extra or {}).get("out_of_scope") or []
+                approval = self._create_approval(
+                    task, "expand_scope", scope,
+                    risk="批准后允许修改允许范围外的文件并继续快验与独立审查",
+                    consequence_if_denied="保持暂停，不执行快验/审查，也不修改范围外文件",
+                )
+                options.append({"id": f"allow_scope_expansion:{approval['approval_id']}",
+                                "label": "允许扩大允许范围", "approval_id": approval["approval_id"],
+                                "description": "批准本次越界文件并继续验证与审查。"})
+            decision = {"reason": reason, "detail": detail, "locked": False, "skipped": [], "options": options}
+        if not any(opt.get("id") == "stop_task" for opt in options):
+            options.append({"id": "stop_task", "label": "停止并交 A 处理", "description": "暂停自动流程，由 A 判断下一步。"})
+        decision["options"] = options
+        if decision_override is None:
+            decision.setdefault("locked", False)
+            decision.setdefault("skipped", [])
         if extra:
             decision.update(extra)
         if approval is not None:
@@ -1434,6 +1599,9 @@ class P3Scheduler(Scheduler):
         decision = task.get("decision") or {}
         options = [opt for opt in decision.get("options", []) if isinstance(opt, dict)]
         ids = {opt.get("id") for opt in options}
+        # 付费授权在 P3 任何暂停态（开发/返工/验证/审查）都必须走统一精确校验与阶段续接
+        if answer.startswith("authorize_paid:"):
+            return super()._handle_decision(task, answer, verify_command=verify_command)
         if task.get("p3_enabled") and decision.get("reason") in PAUSE_REASONS:
             updated_command = False
             verify_pause = decision.get("reason") in (
@@ -1517,6 +1685,112 @@ class P3Scheduler(Scheduler):
             return self._snapshot(task)
         return super()._handle_decision(task, answer)
 
+    def _start_paid_resumed_session(self, task: dict[str, Any], provider: str, model: str,
+                                    prompt: str, phase: str) -> None:
+        prev_provider = task.get("current_provider")
+        if prev_provider and prev_provider != provider:
+            task["switch_trail"].append({
+                "from_provider": prev_provider, "to_provider": provider,
+                "model": model, "reason": "paid_approved", "at": _now(),
+                "phase": phase, "status": "started",
+            })
+        task["status"] = "switching"
+        task["current_step"] = "switching_provider"
+        self._save(task)
+        switch_started = time.time()
+        self._start_pi(task, provider, model, prompt, resume=True)
+        if prev_provider and prev_provider != provider:
+            self._record_switch_stats(task, prev_provider, provider, model,
+                                      "paid_approved", switch_started)
+        self._save(task)
+
+    def _resume_after_paid(self, task: dict[str, Any], provider: str, model: str) -> bool:
+        """付费审批通过后按真实暂停阶段续接，保留完整性检查且不重复写入/返工轮次。"""
+        if not task.get("p3_enabled"):
+            return super()._resume_after_paid(task, provider, model)
+        origin = task.get("paused_from_stage") if task.get("p3_stage") == "paused" else task.get("p3_stage")
+        if not origin:
+            origin = task.get("paused_from_stage")
+        task.pop("paused_from_stage", None)
+        # 开发阶段：已有 B1 会话则续原会话（不重放初始任务）
+        if origin in (None, "b1"):
+            if not task.get("session_id"):
+                return False
+            if not self._resume_workspace(task):
+                return True
+            task["p3_stage"] = "b1"
+            task["decision"] = None
+            self._save(task)
+            prompt = _compose_continuation(
+                task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
+            self._start_paid_resumed_session(task, provider, model, prompt, "b1")
+            return True
+        # 返工 / 验证失败后的返工：续同一 B1 会话，绝不重复记返工轮次或重发返工指令
+        if origin == "reworking":
+            if not task.get("session_id"):
+                task["decision"] = None
+                self._save(task)
+                self._pause(task, "session_missing", "缺少 B1 原会话号，无法续接返工")
+                return True
+            if not self._resume_workspace(task):
+                return True
+            task["p3_stage"] = "reworking"
+            task["status"] = "running"
+            task["current_step"] = "reworking"
+            task["decision"] = None
+            self._save(task)
+            prompt = _compose_continuation(
+                task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
+            self._start_paid_resumed_session(task, provider, model, prompt, "reworking")
+            return True
+        # 独立审查阶段：快验已通过且改动仍在 -> 直接恢复审查；否则从验证检查点恢复
+        if origin == "reviewing":
+            changes = task.get("changes")
+            if h.verification_passed(task.get("verification")) and isinstance(changes, dict) and changes.get("files"):
+                if not self._resume_workspace(task):
+                    return True
+                prev_provider = task.get("current_provider")
+                if prev_provider and prev_provider != provider:
+                    task["switch_trail"].append({
+                        "from_provider": prev_provider, "to_provider": provider,
+                        "model": model, "reason": "paid_approved", "at": _now(),
+                        "phase": "review", "status": "started",
+                    })
+                task["current_provider"] = provider
+                task["current_model"] = model
+                task["p3_stage"] = "reviewing"
+                task["status"] = "reviewing"
+                task["current_step"] = "reviewing"
+                task["decision"] = None
+                self._save(task)
+                self._run_review_round(task, Path(task["project"]), changes)
+                return True
+            if not self._resume_workspace(task):
+                return True
+            task["decision"] = None
+            self._save(task)
+            self._retry_checks(task)
+            return True
+        # 无阶段记录（旧任务）或验证暂停：按已有进度恢复，绝不重放初始任务
+        if task.get("session_id") and task.get("changes") is None and task.get("verification") is None:
+            if not self._resume_workspace(task):
+                return True
+            task["p3_stage"] = "b1"
+            task["decision"] = None
+            self._save(task)
+            prompt = _compose_continuation(
+                task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
+            self._start_paid_resumed_session(task, provider, model, prompt, "b1")
+            return True
+        if task.get("verification") is not None and task.get("changes") is not None:
+            if not self._resume_workspace(task):
+                return True
+            task["decision"] = None
+            self._save(task)
+            self._retry_checks(task)
+            return True
+        return False
+
     def _finalize(self, task: dict[str, Any], verdict: str) -> None:
         if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
             return
@@ -1537,13 +1811,54 @@ class P3Scheduler(Scheduler):
                             f"改动超出允许范围: {', '.join(out_of_scope)}",
                             extra={"out_of_scope": out_of_scope, "verify_only": True})
                 return
+        resolution = task.get("model_resolution") or {}
+        trail = task.get("switch_trail") or []
+        trail_summary = []
+        for item in trail:
+            if not isinstance(item, dict):
+                continue
+            entry = {k: item.get(k) for k in
+                     ("from_provider", "to_provider", "model", "reason", "status", "result", "phase", "at")
+                     if item.get(k) is not None}
+            trail_summary.append(entry)
+
+        def _real_switches(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [item for item in entries if item.get("from_provider") and item.get("to_provider")
+                    and item.get("from_provider") != item.get("to_provider")]
+
+        dev_entries = [item for item in trail_summary
+                       if not str(item.get("phase") or "").startswith("review")]
+        review_entries = [item for item in trail_summary
+                          if str(item.get("phase") or "").startswith("review")]
+        dev_switches = _real_switches(dev_entries)
+        review_switches = _real_switches(review_entries)
+        dev_provider = task.get("development_provider") or task.get("actual_provider") or task.get("current_provider")
+        dev_model = task.get("development_model") or task.get("actual_model") or task.get("current_model")
+        last_review = next((r for r in reversed(task.get("review_history") or [])
+                            if isinstance(r, dict) and r.get("round", 0) > 0), {})
+        review_provider = (task.get("final_review_provider") or last_review.get("actual_provider")
+                           or (task.get("current_provider") if last_review else None))
+        review_model = (task.get("final_review_model") or last_review.get("actual_model")
+                        or (task.get("current_model") if last_review else None))
+        # 已知恢复时间：仅当 Hub 确实给出了最早重试时间时才展示
+        recoveries = []
+        for item in (task.get("runtime_skipped") or []) + list((task.get("decision") or {}).get("skipped") or []):
+            if isinstance(item, dict) and isinstance(item.get("earliestRetryAtMs"), (int, float)):
+                recoveries.append({"provider": item.get("provider"),
+                                   "earliestRetryAtMs": item.get("earliestRetryAtMs")})
         brief = {
             "task_id": task["id"],
             "status": "completed",
             "task_type": task.get("task_type"),
             "executor": task.get("executor") or "pi",
-            "provider": task.get("actual_provider") or task.get("current_provider"),
-            "model": task.get("actual_model") or task.get("current_model"),
+            "provider": dev_provider,
+            "model": dev_model,
+            "model_version": {"canonical": resolution.get("canonical") or dev_model,
+                              "version": resolution.get("version"),
+                              "dynamic": bool(resolution.get("dynamic")),
+                              "family": resolution.get("family")},
+            "development": {"provider": dev_provider, "model": dev_model,
+                            "switch_count": len(dev_switches)},
             "session_id": task.get("session_id"),
             "changes": {k: changes.get(k) or [] for k in ("added", "modified", "deleted")},
             "verification": {"command": verification.get("command"), "exit_code": verification.get("exit_code")},
@@ -1551,13 +1866,32 @@ class P3Scheduler(Scheduler):
                 "rounds": sum(1 for r in (task.get("review_history") or []) if isinstance(r, dict) and r.get("round", 0) > 0),
                 "final_verdict": verdict,
                 "rework_rounds": task.get("rework_rounds", 0),
+                "provider": review_provider, "model": review_model,
+                "switch_count": len(review_switches),
             },
             "switch_trail": task.get("switch_trail") or [],
+            "provider_trail": {
+                "start_provider": (task.get("start_provider") or resolution.get("start_provider")
+                                   or (trail_summary[0].get("from_provider") if trail_summary else None)
+                                   or dev_provider),
+                "end_provider": dev_provider,
+                "switches": trail_summary,
+                "switch_count": fo.count_real_switches(trail_summary),
+                "development": {"provider": dev_provider, "model": dev_model,
+                                "switches": dev_switches, "switch_count": len(dev_switches)},
+                "review": {"provider": review_provider, "model": review_model,
+                           "switches": review_switches, "switch_count": len(review_switches)},
+            },
+            "next_assignment_hint": (
+                f"本次实际使用 {dev_provider}/{dev_model}；下次可直接沿用相同模型简写或该渠道"
+            ),
             "stats": {
                 "durations": dict((task.get("stats") or {}).get("durations") or {}),
             },
             "notes": "风险提示: 独立审查基于当前改动列表与验证证据；业务目标外风险未覆盖。",
         }
+        if recoveries:
+            brief["known_recoveries"] = recoveries
         task["final_brief"] = brief
         task["review_verdict"] = verdict
         task["p3_finalized"] = True

@@ -24,8 +24,10 @@ from typing import Any
 
 if __package__:
     from . import stats as stats_mod
+    from . import failover as fo
 else:
     import stats as stats_mod
+    import failover as fo
 
 PI_BIN = "/Users/qianqian/.local/bin/pi"
 NODE_BIN = "node"
@@ -107,6 +109,15 @@ class SchedulerConfig:
     config_path: str | None = None
     routes: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_ROUTES))
     paid_fallbacks: dict[str, list[list[str]]] = field(default_factory=lambda: copy.deepcopy(DEFAULT_PAID_FALLBACKS))
+    routes_configured: bool = False
+    provider_aliases: dict[str, str] = field(default_factory=lambda: dict(fo.DEFAULT_PROVIDER_ALIASES))
+    provider_order: list[str] = field(default_factory=lambda: list(fo.DEFAULT_PROVIDER_ORDER))
+    provider_order_configured: bool = False
+    paid_providers: list[str] = field(default_factory=lambda: list(fo.DEFAULT_PAID_PROVIDERS))
+    model_shortcuts: dict[str, str] = field(default_factory=lambda: dict(fo.DEFAULT_MODEL_SHORTCUTS))
+    model_equivalents: dict[str, list[dict[str, Any]]] = field(
+        default_factory=lambda: copy.deepcopy(fo.DEFAULT_MODEL_EQUIVALENTS))
+    models_store_path: str | None = None
 
     @classmethod
     def load(cls, state_dir: str | Path, config_path: str | None = None) -> "SchedulerConfig":
@@ -115,13 +126,44 @@ class SchedulerConfig:
             cfg.config_path = str(Path(config_path).expanduser().resolve())
             data = json.loads(Path(config_path).read_text(encoding="utf-8"))
             for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model",
-                        "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec"):
+                        "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec",
+                        "models_store_path"):
                 if key in data and data[key] is not None:
                     setattr(cfg, key, data[key])
             if "routes" in data:
                 cfg.routes = data["routes"]
+                cfg.routes_configured = True
             if "paid_fallbacks" in data:
                 cfg.paid_fallbacks = data["paid_fallbacks"]
+            if isinstance(data.get("provider_aliases"), dict):
+                merged = dict(fo.DEFAULT_PROVIDER_ALIASES)
+                merged.update({str(k): str(v) for k, v in data["provider_aliases"].items() if k and v})
+                cfg.provider_aliases = merged
+            if isinstance(data.get("provider_order"), (list, tuple)):
+                resolved: list[str] = []
+                for item in data["provider_order"]:
+                    provider = fo.resolve_alias(item, cfg.provider_aliases)
+                    if provider and provider not in resolved:
+                        resolved.append(provider)
+                if resolved:
+                    cfg.provider_order = resolved
+                    cfg.provider_order_configured = True
+            if isinstance(data.get("paid_providers"), (list, tuple)):
+                resolved_paid: list[str] = []
+                for item in data["paid_providers"]:
+                    provider = fo.resolve_alias(item, cfg.provider_aliases)
+                    if provider and provider not in resolved_paid:
+                        resolved_paid.append(provider)
+                cfg.paid_providers = resolved_paid
+            if isinstance(data.get("model_shortcuts"), dict):
+                merged_shortcuts = dict(fo.DEFAULT_MODEL_SHORTCUTS)
+                merged_shortcuts.update({str(k): str(v) for k, v in data["model_shortcuts"].items() if k and v})
+                cfg.model_shortcuts = merged_shortcuts
+            if isinstance(data.get("model_equivalents"), dict):
+                merged_equiv = copy.deepcopy(fo.DEFAULT_MODEL_EQUIVALENTS)
+                for key, value in data["model_equivalents"].items():
+                    merged_equiv[str(key)] = value if isinstance(value, list) else []
+                cfg.model_equivalents = merged_equiv
         return cfg
 
 
@@ -595,10 +637,11 @@ class Scheduler:
             tool = (history[-1] or {}).get("tool") if isinstance(history[-1], dict) else None
             reasons.append(f"近期发生 {count} 次工具失败并重试" + (f"（最近: {tool}）" if tool else ""))
         trail = task.get("switch_trail") if isinstance(task.get("switch_trail"), list) else []
-        if trail:
+        real_switches = fo.count_real_switches(trail)
+        if real_switches:
             last = trail[-1] if isinstance(trail[-1], dict) else {}
             reason_kind = last.get("reason") or "未知原因"
-            reasons.append(f"已发生 {len(trail)} 次渠道切换（最近原因: {reason_kind}）")
+            reasons.append(f"已发生 {real_switches} 次渠道切换（最近原因: {reason_kind}）")
         review_rounds = sum(1 for r in (task.get("review_history") or [])
                             if isinstance(r, dict) and int(r.get("round") or 0) > 0)
         if review_rounds:
@@ -734,18 +777,39 @@ class Scheduler:
         for key in ("pending_approval", "approval_history", "failure_history"):
             if key in task:
                 snap[key] = task[key]
+        # P6 轻量反馈：模型解析锁定版本、起止渠道与已知恢复时间（仅当真存在时展示）
+        resolution = task.get("model_resolution")
+        if isinstance(resolution, dict) and resolution.get("canonical"):
+            snap["model_version"] = {"canonical": resolution.get("canonical"),
+                                     "version": resolution.get("version"),
+                                     "dynamic": bool(resolution.get("dynamic")),
+                                     "family": resolution.get("family"),
+                                     "start_provider": resolution.get("start_provider")}
+        trail = task.get("switch_trail") or []
+        snap["switch_count"] = fo.count_real_switches(trail)
         return snap
 
     # ------------------------------------------------------------------ probes
-    def _catalog(self, model_request: str) -> set[tuple[str, str]]:
+    def _catalog_rows(self, model_request: str) -> set[tuple[str, str]]:
+        """Pi 可用目录（带缓存）。
+
+        成功结果缓存 60s；空/失败结果只做 5s 短路缓存（避免频繁拉起子进程，
+        同时不会把短暂异常/瞬间空目录锁死整个任务）。
+        """
+        cache_key = str(model_request)
+        now = time.time()
         with self._registry_lock:
-            cached = self._catalog_cache.get(model_request)
-        if cached is not None and time.time() - cached[0] < 60:
-            return cached[1]
+            cached = self._catalog_cache.get(cache_key)
+        if cached is not None:
+            ttl = 60 if cached[1] else 5
+            if now - cached[0] < ttl:
+                return cached[1]
         env = dict(os.environ, PI_OFFLINE="1")
         try:
-            proc = subprocess.run([self.cfg.pi_bin, "--list-models", model_request], capture_output=True,
-                                  text=True, timeout=30, env=env)
+            args = [self.cfg.pi_bin, "--list-models"]
+            if cache_key:
+                args.append(cache_key)
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=30, env=env)
             rows: set[tuple[str, str]] = set()
             for line in proc.stdout.splitlines():
                 parts = line.split()
@@ -754,8 +818,128 @@ class Scheduler:
         except Exception:
             rows = set()
         with self._registry_lock:
-            self._catalog_cache[model_request] = (time.time(), rows)
+            self._catalog_cache[cache_key] = (now, rows)
         return rows
+
+    def _catalog(self, model_request: str) -> set[tuple[str, str]]:
+        return self._catalog_rows(model_request)
+
+    def _catalog_all(self) -> set[tuple[str, str]]:
+        """全目录：优先空搜索（真 Pi）；为空时聚合配置里的模型/简写查询词并缓存合并结果。"""
+        rows = self._catalog_rows("")
+        if rows:
+            return rows
+        terms: list[str] = []
+        for key in (self.cfg.routes or {}).keys():
+            if key not in terms:
+                terms.append(str(key))
+            for entry in (self.cfg.routes or {}).get(key) or []:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[1]) not in terms:
+                    terms.append(str(entry[1]))
+        for key, target in (self.cfg.model_shortcuts or {}).items():
+            if key not in terms:
+                terms.append(str(key))
+            plain = str(target).split(":", 1)[-1]
+            if plain and plain not in terms:
+                terms.append(plain)
+        for entries in (self.cfg.paid_fallbacks or {}).values():
+            for entry in entries or []:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[1]) not in terms:
+                    terms.append(str(entry[1]))
+        for entries in (self.cfg.model_equivalents or {}).values():
+            if isinstance(entries, dict):
+                entries = list(entries.values())
+            for entry in entries or []:
+                if isinstance(entry, dict) and entry.get("model") and str(entry["model"]) not in terms:
+                    terms.append(str(entry["model"]))
+        for extra in ("flash", "pro", "hy", str(self.cfg.default_model)):
+            if extra and extra not in terms:
+                terms.append(extra)
+        merged: set[tuple[str, str]] = set()
+        for term in terms:
+            merged |= self._catalog_rows(term)
+        if merged:
+            # 合并结果直接缓存到空查询键上，后续调用免去逐个查询词重复拉子进程
+            with self._registry_lock:
+                self._catalog_cache[""] = (time.time(), merged)
+        return merged
+
+    def _model_names(self) -> dict[str, str]:
+        """读取 Pi 本地目录显示名（models-store.json），用于核实可信等价映射。"""
+        candidates: list[Path] = []
+        if self.cfg.models_store_path:
+            candidates.append(Path(self.cfg.models_store_path).expanduser())
+        agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+        if agent_dir:
+            # 显式指定了 agent 目录（含测试隔离目录）时不再回退到真实 home 目录
+            candidates.append(Path(agent_dir).expanduser() / "models-store.json")
+        else:
+            candidates.append(Path.home() / ".pi" / "agent" / "models-store.json")
+        for path in candidates:
+            try:
+                if not path.is_file():
+                    continue
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            names: dict[str, str] = {}
+            if isinstance(data, dict):
+                for provider, info in data.items():
+                    models = info.get("models") if isinstance(info, dict) else None
+                    if not isinstance(models, list):
+                        continue
+                    for item in models:
+                        if not isinstance(item, dict) or not item.get("id"):
+                            continue
+                        model_id = str(item["id"])
+                        name = item.get("name") or item.get("displayName")
+                        if name:
+                            names[f"{provider}/{model_id}"] = str(name)
+                            names.setdefault(model_id, str(name))
+            if names:
+                return names
+        return {}
+
+    def _catalog_models_for(self, provider: str) -> list[str]:
+        rows = self._catalog_all()
+        return sorted({m for p, m in rows if p == provider})
+
+    def _resolve_model_spec(self, task: dict[str, Any]) -> dict[str, Any]:
+        """解析任务请求的模型：固定简写 / 动态家族（flash/pro/hy）+ 起始渠道。"""
+        raw = str(task.get("model") or "")
+        shortcuts = self.cfg.model_shortcuts or {}
+        spec = str(shortcuts.get(raw, raw)).strip()
+        # 动态家族：动态从起始渠道的 Pi 可用目录按数字版本选最新稳定精确型号
+        if spec.startswith("dynamic:"):
+            family = spec.split(":", 1)[1].strip().lower()
+            return self._resolve_dynamic_family(task, family)
+        # 固定模型简写（配置里映射到具体 canonical 型号）
+        canonical = spec
+        versions = fo.parse_version(canonical)
+        return {"status": "resolved", "canonical": canonical, "version": ".".join(map(str, versions)) if versions else None,
+                "channel_model": canonical, "dynamic": False}
+
+    def _resolve_dynamic_family(self, task: dict[str, Any], family: str) -> dict[str, Any]:
+        if family not in fo.FAMILY_ID_PATTERNS:
+            return {"status": "unknown_family", "family": family}
+        start = task.get("locked_provider") or task.get("start_provider")
+        if not start:
+            order = task.get("provider_order") or self.cfg.provider_order or []
+            start = order[0] if order else None
+        if not start:
+            return {"status": "no_start_provider", "family": family}
+        # 从起始渠道的 Pi 可用目录选最新稳定精确型号
+        provider_models = self._catalog_models_for(start)
+        names = self._model_names()
+        provider_names = {m: names.get(f"{start}/{m}", "") for m in provider_models}
+        resolved = fo.resolve_dynamic_model(family, provider_models, provider_names)
+        if resolved.get("status") != "resolved":
+            resolved["start_provider"] = start
+            return resolved
+        # 锁定版本 canonical；跨渠道只能精确同款或可信等价映射
+        resolved.update({"dynamic": True, "family": family, "start_provider": start,
+                         "canonical": resolved["canonical"], "version": resolved["version"]})
+        return resolved
 
     def _hub_query(self, provider: str, model: str) -> dict[str, Any]:
         script = Path(self.cfg.hub_query_script)
@@ -777,32 +961,123 @@ class Scheduler:
         except Exception:
             return {"status": "error"}
 
-    def _resolve_providers(self, task: dict[str, Any]) -> tuple[list[list[str]], list[dict[str, Any]]]:
-        model = task["model"]
-        route = {provider: exact for provider, exact in self.cfg.routes.get(model, [])}
-        candidates: list[list[str]] = []
+    def _provider_candidates(self, task: dict[str, Any]) -> tuple[str, str | None, list[str], list[dict[str, Any]]]:
+        """为任务算出锁定型号与合法渠道顺序（不管当前是否可用）。
+
+        返回 (canonical_model, dynamic_start_provider, ordered_providers, skipped)。
+        优先级：显式锁定 provider（不回退） > 任务 provider_order > 配置默认顺序。
+        """
         skipped: list[dict[str, Any]] = []
+        aliases = self.cfg.provider_aliases
         locked = task.get("locked_provider")
+        if isinstance(locked, str) and locked:
+            resolved_locked = fo.resolve_alias(locked, aliases) or locked
+            locked = resolved_locked
+            task["locked_provider"] = resolved_locked
+        model_spec = task.get("model_resolution")
+        if not isinstance(model_spec, dict) or model_spec.get("request") != task.get("model"):
+            model_spec = self._resolve_model_spec(task)
+            model_spec["request"] = task.get("model")
+            task["model_resolution"] = model_spec
+        if model_spec.get("status") != "resolved":
+            return "", None, [], [{"provider": None, "reason": model_spec.get("status") or "model_unresolved",
+                                   "detail": model_spec}]
+        canonical = str(model_spec["canonical"])
+        dynamic = bool(model_spec.get("dynamic"))
+        start = model_spec.get("start_provider") if dynamic else task.get("start_provider")
+
+        # 旧式显式 routes（含不显式 provider_order 的静态旧配置）兼容：显式配置了 routes
+        # 且未配置 provider_order 时，仍按 routes[model] 的 provider 顺序优先。
+        route_order: list[str] = []
+        if self.cfg.routes_configured and not self.cfg.provider_order_configured:
+            entries = (self.cfg.routes or {}).get(canonical) or (self.cfg.routes or {}).get(str(task.get("model"))) or []
+            for entry in entries:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                    provider = fo.resolve_alias(entry[0], aliases) or str(entry[0])
+                    if provider not in route_order:
+                        route_order.append(provider)
+
         if locked:
-            if locked in route:
-                candidates.append([locked, route[locked]])
-            else:
-                skipped.append({"provider": locked, "reason": "model_not_configured"})
-            return self._filter_candidates(model, candidates, skipped, locked=True)
-        order = task.get("provider_order")
-        if order:
-            for provider in order:
-                if provider in route:
-                    candidates.append([provider, route[provider]])
-                else:
-                    skipped.append({"provider": provider, "reason": "model_not_configured"})
+            ordered = [locked]
         else:
-            candidates = [[provider, exact] for provider, exact in self.cfg.routes.get(model, [])]
-        return self._filter_candidates(model, candidates, skipped, locked=False)
+            raw_order: list[Any] = []
+            task_order = task.get("provider_order")
+            if task_order:
+                raw_order = list(task_order)
+            elif route_order:
+                raw_order = list(route_order)
+            elif self.cfg.provider_order:
+                raw_order = list(self.cfg.provider_order)
+            ordered, alias_skipped = fo.normalize_provider_list(raw_order, aliases)
+            skipped.extend(alias_skipped)
+            # 指定为起点（动态或固定模型均适用）：起点渠道排首位，失效后按许可顺序继续
+            if start and not locked:
+                ordered = [start] + [p for p in ordered if p != start]
+        return canonical, start, ordered, skipped
+
+    def _channel_model(self, provider: str, canonical: str) -> tuple[str | None, str]:
+        rows = self._catalog_all()
+        if not rows:
+            # 目录不可读取：绝不能假定授权存在；返回空让上游按 not_authorized 处理
+            return None, "not_authorized_or_model_missing"
+        return fo.channel_model_for(provider, canonical, rows, self.cfg.model_equivalents, self._model_names())
+
+    def _candidate_entries(self, task: dict[str, Any]) -> tuple[list[list[Any]], list[dict[str, Any]]]:
+        """把所有合法渠道解析成 [provider, channel_model, canonical_model, match, paid] 列表。
+
+        旧 routes 只决定候选顺序，不构成付费授权；配置的付费渠道始终标记 paid=True，
+        必须在具体调用前由当前任务的 channel + 精确版本审批放行。
+        """
+        canonical, _start, ordered, skipped = self._provider_candidates(task)
+        if canonical == "":
+            return [], skipped
+        paid_set = set(self.cfg.paid_providers or [])
+        entries: list[list[Any]] = []
+        for provider in ordered:
+            channel_model, match = self._channel_model(provider, canonical)
+            if not channel_model:
+                skipped.append({"provider": provider, "reason": match})
+                continue
+            paid = provider in paid_set
+            entries.append([provider, channel_model, canonical, match, paid])
+        return entries, skipped
+
+    def _resolve_providers(self, task: dict[str, Any]) -> tuple[list[list[str]], list[dict[str, Any]]]:
+        """返回当前可用的免费 [[provider, channel_model], ...]（保持顺序，不循环）与跳过原因。
+
+        付费渠道不进入自动可用列表：只有用户明确批准后才由审批流程单独启动。
+        """
+        entries, skipped = self._candidate_entries(task)
+        if not entries and not skipped:
+            return [], []
+        # 用户直接指定的起点/锁定渠道就是付费渠道：先请求明确授权，不能先跑其他免费渠道。
+        if entries and bool(entries[0][4]):
+            skipped = list(skipped) + [{"provider": entries[0][0], "reason": "paid_approval_required"}]
+            return [], skipped
+        usable: list[list[str]] = []
+        for entry in entries:
+            provider, channel_model, paid = entry[0], entry[1], bool(entry[4])
+            if paid:
+                # 付费渠道只作为审批选项，绝不在未批准前自动调用
+                continue
+            if provider in HUB_PROVIDERS:
+                hub = self._hub_query(provider, channel_model)
+                if hub.get("status") == "unavailable":
+                    skipped.append({
+                        "provider": provider, "reason": "pool_unavailable",
+                        **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {}),
+                        **({"reasons": hub.get("reasons")} if hub.get("reasons") else {}),
+                        **({"tryableAccounts": hub.get("tryableAccounts"), "totalAccounts": hub.get("totalAccounts")}
+                           if hub.get("totalAccounts") is not None else {}),
+                    })
+                    continue
+            usable.append([provider, channel_model])
+        return usable, skipped
 
     def _filter_candidates(self, model: str, candidates: list[list[str]], skipped: list[dict[str, Any]],
                            locked: bool) -> tuple[list[list[str]], list[dict[str, Any]]]:
-        rows = self._catalog(model)
+        """兼容旧调用：按精确 model 过滤候选。"""
+        rows = self._catalog_rows(model) or self._catalog_all()
         usable: list[list[str]] = []
         for provider, exact_model in candidates:
             if exact_model != model:
@@ -834,17 +1109,27 @@ class Scheduler:
                 "earliestRetryAtMs": min(retries),
                 "description": "等相关 Provider 账号冷却/额度恢复后再派发，期间不调用模型、不扣费。",
             })
+        choices = sorted(set(self.cfg.routes.keys()) | set(self.cfg.model_shortcuts.keys()))
         options.append({
             "id": "change_model", "label": "改选模型",
-            "choices": sorted(self.cfg.routes.keys()),
+            "choices": choices,
             "description": "换一个已有授权的模型重新派发。",
         })
+        # 付费渠道：显式配置的 paid_fallbacks + 同款型号解析到付费渠道的候选（如动态 flash -> ds）
         paid_entries: list[tuple[str, str]] = []
         if not locked:
             for provider, exact_model in self.cfg.paid_fallbacks.get(task["model"], []):
-                rows = self._catalog(exact_model)
+                rows = self._catalog_all()
                 if (provider, exact_model) in rows:
                     paid_entries.append((provider, exact_model))
+        try:
+            entries, _ = self._candidate_entries(task)
+            for entry in entries:
+                provider, channel_model, _canonical, _match, paid = entry[0], entry[1], entry[2], entry[3], entry[4]
+                if paid and (provider, channel_model) not in paid_entries:
+                    paid_entries.append((provider, channel_model))
+        except Exception:
+            pass
         approval = None
         if paid_entries:
             approval = self._create_approval(
@@ -1169,6 +1454,34 @@ class Scheduler:
     def _handle_success(self, task: dict[str, Any], rt: dict[str, Any]) -> bool:
         return False
 
+    def _capture_pause_state(self, task: dict[str, Any], reason: str) -> None:
+        """阻塞/暂停前保存必要现场（P3 保存阶段与隔离副本指纹）。"""
+        return None
+
+    def _resume_after_paid(self, task: dict[str, Any], provider: str, model: str) -> bool:
+        """付费审批通过后从正确阶段续接（P3 覆盖）；返回 True 表示已接管。"""
+        if task.get("p3_enabled"):
+            return False
+        if not task.get("session_id"):
+            return False
+        prev_provider = task.get("current_provider")
+        if prev_provider and prev_provider != provider:
+            task["switch_trail"].append({
+                "from_provider": prev_provider, "to_provider": provider,
+                "model": model, "reason": "paid_approved", "at": _now(),
+                "phase": "b1", "status": "started",
+            })
+        task["status"] = "switching"
+        task["current_step"] = "switching_provider"
+        self._save(task)
+        prompt = _compose_continuation(task, str(prev_provider or ""), provider, "provider_unavailable")
+        switch_started = time.time()
+        self._start_pi(task, provider, model, prompt, resume=True)
+        if prev_provider != provider:
+            self._record_switch_stats(task, prev_provider, provider, model, "paid_approved", switch_started)
+        self._save(task)
+        return True
+
     def _wait_for_pi_session(self, task: dict[str, Any], rpc: PiRpc, rt: dict[str, Any],
                              timeout: float = 15.0) -> tuple[str | None, str | None]:
         """发送任务前先等 get_state 并校验会话身份；失败时绝不发送 prompt。"""
@@ -1198,9 +1511,33 @@ class Scheduler:
         with self._lock_for(task["id"]):
             self._start_pi_locked(task, provider, exact_model, prompt, resume)
 
+    def _block_for_paid_approval(self, task: dict[str, Any], provider: str, exact_model: str) -> None:
+        self._capture_pause_state(task, "paid_approval_required")
+        decision = self._decision(task, [{"provider": provider, "reason": "paid_approval_required"}],
+                                  "paid_approval_required", locked=bool(task.get("locked_provider")))
+        decision["detail"] = "调用付费渠道前需要当前任务、渠道与准确版本的明确授权；未授权前不会调用"
+        task["status"] = "blocked_needs_decision"
+        task["current_step"] = "blocked_needs_decision"
+        task["decision"] = decision
+        task["error"] = None
+        self._save(task)
+        self._queue_notify_released(task)
+
     def _start_pi_locked(self, task: dict[str, Any], provider: str, exact_model: str, prompt: str, resume: bool) -> None:
         if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
             return
+        locked = task.get("locked_provider")
+        if locked and provider != locked:
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = f"已锁定 Provider={locked}，拒绝跨渠道切换到 {provider}"
+            self._save(task)
+            return
+        if provider in set(self.cfg.paid_providers or []):
+            canonical = str((task.get("model_resolution") or {}).get("canonical") or task.get("model") or "")
+            if not fo.has_valid_paid_approval(task, provider, canonical, exact_model):
+                self._block_for_paid_approval(task, provider, exact_model)
+                return
         skill_error = self._pre_start_skill_check(task)
         if skill_error is not None:
             if task.get("status") == "blocked_needs_decision":
@@ -1338,6 +1675,10 @@ class Scheduler:
                         }
                     if msg.get("stopReason") == "error":
                         rt["last_error"] = msg.get("errorMessage") or "assistant error"
+                    else:
+                        # 先断连/自动重试后最终正常 stop：必须清除前一次错误，不能丢失有效结果；
+                        # 若最终仍是 error 会在上面重新写入，取消/模型/会话不符优先于 last_error。
+                        rt["last_error"] = None
                     usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else rec.get("usage")
                     if not isinstance(usage, dict):
                         usage = rt.get("pending_usage")
@@ -1464,10 +1805,7 @@ class Scheduler:
         if rt.get("session_mismatch"):
             return "session_mismatch"
         if rt["last_error"]:
-            msg = str(rt["last_error"])
-            if any(marker in msg for marker in ("可尝试 0/", "无可用账号", "POOL_UNAVAILABLE", "暂不可用（可尝试 0")):
-                return "pool_unavailable"
-            return "provider_error"
+            return fo.classify_provider_error(rt["last_error"])
         if not rt["settled"]:
             return "interrupted"
         if not rt["final_text"].strip():
@@ -1516,32 +1854,84 @@ class Scheduler:
             self._save(task)
             self._queue_notify_released(task)
             return
-        # switch to next untried pre-resolved provider (each provider once)
-        plan = task.get("provider_plan") or []
-        tried = set(task.get("tried_providers") or [])
+        if kind in fo.NON_SWITCH_KINDS:
+            # 业务/工具错误、策略权限拒绝、上下文可能丢失等不得误切 Provider
+            task.setdefault("non_switch_failures", []).append(
+                {"provider": prev_provider, "reason": kind, "at": _now()})
+            decision = self._decision(task, [], kind, locked=bool(task.get("locked_provider")))
+            decision["detail"] = f"执行失败（{kind}），属于不可自动切换的错误类型；已停止等待 A 决策"
+            task["status"] = "blocked_needs_decision"
+            task["decision"] = decision
+            task["current_step"] = "blocked_needs_decision"
+            task["error"] = None
+            self._save(task)
+            self._queue_notify_released(task)
+            return
+        # 运行期自动切换：按许可顺序取下一家未试过的免费渠道（每家仅一次，不循环）。
+        # tried 按阶段隔离：B1 开发 / 返工 / 独立审查各自独立尝试，不因上一阶段失败锁死下一阶段。
+        phase = str(task.get("p3_stage") or "b1")
+        tried_map = task.get("tried_by_phase")
+        tried_map = tried_map if isinstance(tried_map, dict) else {}
+        # 每轮返工/审查独立重试渠道：不同轮次按 round 隔离；首轮 B1 兼容旧 tried_providers
+        if phase == "reworking":
+            phase_key = f"reworking:{int(task.get('rework_rounds') or 0) + 1}"
+        elif phase == "reviewing":
+            phase_key = f"reviewing:{int(task.get('review_round') or 0) + 1}"
+        else:
+            phase_key = phase
+        tried = set(tried_map.get(phase_key) or [])
+        if not tried and phase == "b1":
+            tried = set(task.get("tried_providers") or [])
         if prev_provider:
             tried.add(prev_provider)
-        nxt: list[str] | None = None
-        for entry in plan:
-            provider, exact_model = entry[0], entry[1]
+        entries, _entry_skipped = self._candidate_entries(task)
+        # 以 plan 为优先（已解析的可用顺序），plan 为空时回退到当前配置顺序
+        plan_providers = [str(entry[0]) for entry in (task.get("provider_plan") or [])
+                          if isinstance(entry, (list, tuple)) and entry]
+        order: list[str] = list(plan_providers)
+        for entry in entries:
+            if entry[0] not in order:
+                order.append(str(entry[0]))
+        entry_by_provider = {str(entry[0]): entry for entry in entries}
+        nxt: list[Any] | None = None
+        skipped_runtime: list[dict[str, Any]] = []
+        for provider in order:
             if provider in tried:
                 continue
+            info = entry_by_provider.get(provider)
+            if info is not None and bool(info[4]):
+                # 付费渠道：不自动切，留给审批选项
+                continue
+            if info is None:
+                channel_model, match = self._channel_model(provider, str((task.get("model_resolution") or {}).get("canonical") or task.get("model")))
+                if not channel_model:
+                    tried.add(provider)
+                    skipped_runtime.append({"provider": provider, "reason": match})
+                    continue
+            else:
+                channel_model = str(info[1])
             if provider in HUB_PROVIDERS:
-                hub = self._hub_query(provider, exact_model)
+                hub = self._hub_query(provider, channel_model)
                 if hub.get("status") == "unavailable":
                     tried.add(provider)
-                    task.setdefault("runtime_skipped", []).append({"provider": provider, "reason": "pool_unavailable",
-                                                                    **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {})})
+                    skipped_runtime.append({"provider": provider, "reason": "pool_unavailable",
+                                             **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {})})
                     continue
-            nxt = [provider, exact_model]
+            nxt = [provider, channel_model]
             break
-        task["tried_providers"] = sorted(tried)
+        task["tried_providers"] = sorted(set(task.get("tried_providers") or []) | tried)
+        tried_map[phase_key] = sorted(tried)
+        task["tried_by_phase"] = tried_map
+        if skipped_runtime:
+            task.setdefault("runtime_skipped", []).extend(skipped_runtime)
+        # 明确锁定 Provider（旧语义）绝不自动回退
         if nxt is not None and not task.get("locked_provider"):
             new_provider, exact_model = nxt
             task["switch_trail"].append({
                 "from_provider": prev_provider, "to_provider": new_provider,
                 "model": exact_model, "reason": kind, "at": _now(),
-                "session_id": task.get("session_id"),
+                "session_id": task.get("session_id"), "phase": task.get("p3_stage") or "b1",
+                "status": "started",
             })
             task["status"] = "switching"
             task["current_step"] = "switching_provider"
@@ -1551,10 +1941,13 @@ class Scheduler:
                       if resume else self._initial_prompt(task))
             switch_started = time.time()
             self._start_pi(task, new_provider, exact_model, prompt, resume)
+            if task.get("status") == "running" and self._get_rpc(task["id"]):
+                task["switch_trail"][-1]["status"] = "started"
+                task["switch_trail"][-1]["result"] = "started"
             self._record_switch_stats(task, prev_provider, new_provider, exact_model, kind, switch_started)
             self._save(task)
             return
-        # no provider left -> block with options (do not loop)
+        # 所有自动渠道用尽 -> 暂停（不循环）
         skipped = list(task.get("runtime_skipped") or [])
         skipped.extend({"provider": p, "reason": "failed_tried"} for p in sorted(tried))
         decision = self._decision(task, skipped, kind, locked=bool(task.get("locked_provider")))
@@ -1747,7 +2140,53 @@ class Scheduler:
         project = str(Path(str(args.get("project") or ".")).expanduser().resolve())
         task_id = "p2-" + secrets.token_hex(4)
         executor = str(args.get("executor") or "pi")
-        model = str(args.get("model") or self.cfg.default_model)
+        aliases = self.cfg.provider_aliases
+        model_request = str(args.get("model") or self.cfg.default_model).strip()
+        # 支持 wb-flash / wb/flash 或分开传 provider + model：渠道指为起始渠道，失效后按许可顺序继续
+        shorthand_alias, model_rest = fo.split_model_shorthand(model_request, aliases)
+        model = model_rest or model_request
+        explicit_provider = args.get("provider") or None
+        if isinstance(explicit_provider, str) and explicit_provider.strip():
+            explicit_provider = fo.resolve_alias(explicit_provider, aliases) or explicit_provider.strip()
+        else:
+            explicit_provider = None
+        start_alias = fo.resolve_alias(shorthand_alias, aliases) if shorthand_alias else None
+        order_raw = args.get("provider_order")
+        order_resolved: list[str] | None = None
+        if order_raw:
+            order_resolved, _order_skipped = fo.normalize_provider_list(order_raw, aliases)
+            order_resolved = order_resolved or None
+        start_raw = args.get("start_provider")
+        start_arg = fo.resolve_alias(start_raw, aliases) if isinstance(start_raw, str) and start_raw.strip() else None
+        # 「指定为起点」语义：简写前缀 / provider+简写模型（分开传参）/ provider+provider_order /
+        # 新 start_provider 入口；失效后允许在许可顺序内切。
+        # 旧 API：仅 provider + 普通模型 id → 仍锁定不回退。
+        is_shortcut = model in (self.cfg.model_shortcuts or {})
+        start_only = False
+        locked_provider = explicit_provider
+        start_provider: str | None = None
+        if start_arg:
+            start_only = True
+            start_provider = start_arg
+            locked_provider = None
+            if order_resolved:
+                order_resolved = [start_arg] + [p for p in order_resolved if p != start_arg]
+            else:
+                order_resolved = [start_arg] + [p for p in self.cfg.provider_order if p != start_arg]
+        elif start_alias:
+            start_only = True
+            start_provider = start_alias
+            locked_provider = None
+            if order_resolved:
+                order_resolved = [start_alias] + [p for p in order_resolved if p != start_alias]
+        elif explicit_provider and (order_resolved or is_shortcut):
+            start_only = True
+            start_provider = explicit_provider
+            locked_provider = None
+            if order_resolved:
+                order_resolved = [explicit_provider] + [p for p in order_resolved if p != explicit_provider]
+            else:
+                order_resolved = [explicit_provider] + [p for p in self.cfg.provider_order if p != explicit_provider]
         acceptance = args.get("acceptance")
         if isinstance(acceptance, str):
             acceptance = [acceptance]
@@ -1757,8 +2196,9 @@ class Scheduler:
             "user_request": str(args.get("user_request") or ""),
             "acceptance": acceptance or [], "task_type": args.get("task_type") or "general",
             "allowed_scope": args.get("allowed_scope", "项目目录内"), "executor": executor,
-            "model": model, "locked_provider": args.get("provider") or None,
-            "provider_order": args.get("provider_order"),
+            "model": model, "locked_provider": locked_provider,
+            "start_provider": start_provider if start_only else None,
+            "provider_order": order_resolved,
             "current_provider": None, "current_model": None, "actual_provider": None, "actual_model": None,
             "session_id": None, "result": "", "error": None, "question": None, "decision": None,
             "controller": controller,
@@ -1799,8 +2239,12 @@ class Scheduler:
             usable, skipped = self._resolve_providers(task)
             task["provider_plan"] = usable
             if not usable:
+                resolution = task.get("model_resolution") or {}
+                decision_reason = "model_resolution_failed" if resolution.get("status") != "resolved" else "no_available_provider"
                 task["status"] = "blocked_needs_decision"
-                task["decision"] = self._decision(task, skipped, "no_available_provider", locked=bool(task.get("locked_provider")))
+                task["decision"] = self._decision(task, skipped, decision_reason, locked=bool(task.get("locked_provider")))
+                if decision_reason == "model_resolution_failed":
+                    task["decision"]["detail"] = self._resolution_failure_detail(resolution, skipped)
                 task["current_step"] = "blocked_needs_decision"
                 self._release_dispatch_lock(task)
                 self._save(task)
@@ -1811,6 +2255,23 @@ class Scheduler:
                 self._release_dispatch_lock(task)
             self._save(task)
             return self._snapshot(task)
+
+    @staticmethod
+    def _resolution_failure_detail(resolution: dict[str, Any], skipped: list[dict[str, Any]]) -> str:
+        status = resolution.get("status")
+        family = resolution.get("family")
+        start = resolution.get("start_provider")
+        if status == "ambiguous":
+            return (f"无法确定 {family} 的最新稳定型号（候选: {resolution.get('candidates')}）；"
+                    "存在多个同版本号模型，停止并等待明确指定")
+        if status == "none":
+            return (f"渠道 {start} 的 Pi 可用目录中没有可识别的稳定 {family} 型号；"
+                    "未知或不支持，停止并等待明确指定")
+        if status == "unknown_family":
+            return f"未知的动态模型家族: {family}；停止并等待明确指定"
+        if status == "no_start_provider":
+            return "动态模型缺少起始渠道；请指定 provider 或 provider_order"
+        return f"模型解析失败: {status} {resolution}" if not skipped else f"模型/渠道不可用: {skipped}"
 
     def wait(self, task_id: str, timeout_sec: float = 30.0) -> dict[str, Any]:
         task = self._load(task_id)
@@ -1855,13 +2316,26 @@ class Scheduler:
             # 超时且任务仍活跃（运行/审查/切换/排队）：精简快照省 Token；完整数据可随时 get
             compact: dict[str, Any] = {}
             for key in COMPACT_SNAPSHOT_FIELDS:
-                if key == "compact":
+                if key in ("compact", "switch_trail"):
                     continue
-                if key in snap:
+                if key == "stats" and key in snap:
+                    stats_copy = copy.deepcopy(snap.get("stats"))
+                    if isinstance(stats_copy, dict):
+                        stats_copy.pop("switches", None)
+                    compact[key] = stats_copy
+                elif key in snap:
                     compact[key] = snap[key]
                 elif key == "queue_position" and queued:
                     compact[key] = snap.get("queue_position")
             compact["compact"] = True
+            # 轻量 wait：只给当前渠道与切换次数等必要状态，完整轨迹留给 get
+            compact["current_provider"] = snap.get("current_provider")
+            compact["switch_count"] = snap.get("switch_count", 0)
+            if isinstance(snap.get("switch_trail"), list) and snap["switch_trail"]:
+                last_switch = snap["switch_trail"][-1]
+                if isinstance(last_switch, dict):
+                    compact["last_switch"] = {k: last_switch.get(k) for k in
+                                              ("from_provider", "to_provider", "reason", "result", "phase") if last_switch.get(k) is not None}
             compact["full_snapshot_hint"] = f"超时且任务仍活跃，已返回精简快照；完整数据请调用 get(task_id={task['id']})"
             return compact
         snap["compact"] = False
@@ -2021,15 +2495,26 @@ class Scheduler:
                     task["decision"] = {**decision, "reply_error": approval_error}
                     self._save(task)
                     return self._snapshot(task)
+                canonical = str((task.get("model_resolution") or {}).get("canonical") or task.get("model") or "")
+                expected_model, match = self._channel_model(provider, canonical)
+                approval = task.get("pending_approval") or {}
+                scope = approval.get("scope") or []
+                if expected_model != model or f"{provider}:{model}" not in scope:
+                    task["decision"] = {**decision, "reply_error": "批准选项与当前任务锁定的渠道/准确版本不一致，已拒绝"}
+                    self._save(task)
+                    return self._snapshot(task)
                 self._resolve_approval(task, "approved")
-                task["model"] = model
+                # 只对“本任务的该渠道+准确锁定版本”生效；不改写任务请求/锁定版本，保证同款锁定。
+                task["approved_paid"] = {"task_id": task["id"], "provider": provider, "model": model,
+                                          "approval_id": approval_id, "canonical": canonical,
+                                          "at": _now()}
                 task["locked_provider"] = provider
                 task["provider_order"] = [provider]
+                task.pop("start_provider", None)
                 task["provider_plan"] = []
                 task["decision"] = None
-                task["status"] = "created"
-                self._save(task)
-                usable, skipped = ([[provider, model]], []) if (provider, model) in self._catalog(model) else ([], [
+                rows = self._catalog_all()
+                usable, skipped = ([[provider, model]], []) if (provider, model) in rows else ([], [
                     {"provider": provider, "reason": "not_authorized_or_model_missing"}])
                 task["provider_plan"] = usable
                 if not usable:
@@ -2037,6 +2522,11 @@ class Scheduler:
                     task["decision"] = self._decision(task, skipped, "no_available_provider", True)
                     self._save(task)
                     return self._snapshot(task)
+                # 从正确阶段续接：有进度/会话（开发、返工、审查任一阶段）则续原会话，不重放原任务
+                if self._resume_after_paid(task, provider, model):
+                    return self._snapshot(task)
+                task["status"] = "created"
+                self._save(task)
                 provider, exact_model = usable[0]
                 self._start_pi(task, provider, exact_model, self._initial_prompt(task), resume=False)
                 self._drive(task)
@@ -2045,10 +2535,15 @@ class Scheduler:
             model = answer.split(":", 1)[1]
             change_opt = next((opt for opt in options if opt.get("id") == "change_model"), None)
             choices = change_opt.get("choices") if isinstance(change_opt, dict) else None
+            known_models = set(self.cfg.routes.keys()) | set(self.cfg.model_shortcuts.keys())
             allowed = answer in ids or (change_opt is not None and isinstance(choices, list) and model in choices)
-            if allowed and model in self.cfg.routes:
+            if allowed and model in known_models:
                 task["model"] = model
+                task.pop("model_resolution", None)
+                task.pop("approved_paid", None)
+                self._resolve_approval(task, "revoked", "模型已切换，旧付费批准失效")
                 task["locked_provider"] = None
+                task.pop("start_provider", None)
                 task["provider_plan"] = []
                 task["decision"] = None
                 task["status"] = "created"
@@ -2057,7 +2552,11 @@ class Scheduler:
                 task["provider_plan"] = usable
                 if not usable:
                     task["status"] = "blocked_needs_decision"
-                    task["decision"] = self._decision(task, skipped, "no_available_provider", False)
+                    resolution = task.get("model_resolution") or {}
+                    dr = "model_resolution_failed" if resolution.get("status") != "resolved" else "no_available_provider"
+                    task["decision"] = self._decision(task, skipped, dr, False)
+                    if dr == "model_resolution_failed":
+                        task["decision"]["detail"] = self._resolution_failure_detail(resolution, skipped)
                     self._save(task)
                     return self._snapshot(task)
                 provider, exact_model = usable[0]

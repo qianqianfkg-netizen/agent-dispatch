@@ -63,8 +63,9 @@ def daemon_socket_path(state_dir: str | Path) -> Path:
     """共享 daemon socket 路径。
 
     优先 state_dir/daemon.sock；若路径接近 AF_UNIX 长度上限（95 字节），
-    回退到 state_dir 内的短名（.s/daemon.sock），既不超出长度也仍属该 state_dir；
-    仅当 state_dir 本身过长时才使用用户私有 /tmp 目录。
+    回退到 state_dir 内的短名（.d/s），既不超出长度也仍属该 state_dir；
+    仅当 state_dir 本身过长时才使用用户私有 /tmp 目录；若宿主禁止写 /tmp（嵌套沙箱），
+    退回 state_dir 内短名（更长的绝对路径由 bind/connect 的相对路径处理）。
     """
     state = Path(state_dir).expanduser().resolve()
     candidate = state / "daemon.sock"
@@ -74,12 +75,50 @@ def daemon_socket_path(state_dir: str | Path) -> Path:
     if len(str(short).encode("utf-8")) < 95:
         return short
     # 极长 state_dir：优先 /tmp 私有目录；若宿主禁止写 /tmp（嵌套沙箱），
-    # 退回到 state_dir 内的短文件名（可能接近上限，但仍保留可用的唯一路径）。
+    # 退回 state_dir 内的短名（若仍超过长上限，由 bind/connect 用 chdir+相对名绕过）。
     try:
         digest = hashlib.sha256(str(state).encode("utf-8")).hexdigest()[:16]
         return _private_tmp_dir() / f"daemon-{digest}.sock"
     except OSError:
-        return state / "daemon.sock"
+        return short
+
+
+AF_UNIX_PATH_MAX = 103
+_CHDIR_LOCK = threading.Lock()
+
+
+def unix_bind(server: "socket.socket", socket_path: Path) -> None:
+    """绑定 AF_UNIX socket；绝对路径过长时改用 chdir + 相对名绕过 OS 长度上限。"""
+    raw = str(socket_path)
+    if len(raw.encode("utf-8")) <= AF_UNIX_PATH_MAX:
+        server.bind(raw)
+        return
+    parent = str(Path(socket_path).parent)
+    name = Path(socket_path).name
+    with _CHDIR_LOCK:
+        prev = os.getcwd()
+        os.chdir(parent)
+        try:
+            server.bind(name)
+        finally:
+            os.chdir(prev)
+
+
+def unix_connect(sock: "socket.socket", socket_path: Path) -> None:
+    """连接 AF_UNIX socket；绝对路径过长时改用 chdir + 相对名。"""
+    raw = str(socket_path)
+    if len(raw.encode("utf-8")) <= AF_UNIX_PATH_MAX:
+        sock.connect(raw)
+        return
+    parent = str(Path(socket_path).parent)
+    name = Path(socket_path).name
+    with _CHDIR_LOCK:
+        prev = os.getcwd()
+        os.chdir(parent)
+        try:
+            sock.connect(name)
+        finally:
+            os.chdir(prev)
 
 
 def config_fingerprint(config_path: str | None) -> str:
@@ -353,7 +392,7 @@ class DaemonServer:
                     self.socket_path.unlink()
                 except OSError:
                     pass
-            server.bind(str(self.socket_path))
+            unix_bind(server, self.socket_path)
         finally:
             os.umask(old_umask)
         try:

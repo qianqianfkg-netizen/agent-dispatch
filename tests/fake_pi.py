@@ -49,7 +49,19 @@ if "--list-models" in args:
     else:
         catalog = json.loads(Path(raw_catalog).read_text(encoding="utf-8")) if Path(raw_catalog).exists() else {}
     print("provider  model")
-    for row in catalog.get(request, []):
+    if request:
+        rows = catalog.get(request, [])
+    else:
+        # 与真实 Pi 一致：--list-models 不带搜索词时返回全部目录
+        seen = set()
+        rows = []
+        for entries in catalog.values():
+            for row in entries:
+                key = (row[0], row[1])
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(row)
+    for row in rows:
         print(f"{row[0]}  {row[1]}")
     sys.exit(0)
 
@@ -164,13 +176,19 @@ for line in sys.stdin:
         log({"event": "prompt", "provider": provider, "model": model, "session": sid,
              "message": message})
         # P3 scripted flows: review prompt / rework prompt / B1 bugfix steps
-        if "[Agent Dispatch 复核审查]" in message and isinstance(scenario.get("p3_reviews"), list) and scenario["p3_reviews"]:
-            steps = scenario["p3_reviews"]
-            step = steps[next_index("review", len(steps))]
+        if "[Agent Dispatch 复核审查]" in message and (scenario.get("p3_reviews") or scenario.get("p3_reviews_by_provider")):
+            steps = (scenario.get("p3_reviews_by_provider") or {}).get(provider) or scenario.get("p3_reviews") or []
+            counter = f"review:{provider}" if (scenario.get("p3_reviews_by_provider") or {}).get(provider) else "review"
+            step = steps[next_index(counter, len(steps))]
             behavior = step.get("behavior", "normal")
             if behavior == "exit_no_settle":
                 sys.exit(0)
-            if behavior == "empty":
+            if behavior == "error":
+                out({"type": "message_end", "message": {
+                    "role": "assistant", "content": [], "provider": provider, "model": model,
+                    "stopReason": "error", "errorMessage": step.get("error_message", "provider over loaded")}})
+                out({"type": "agent_settled", "aborted": False})
+            elif behavior == "empty":
                 out({"type": "message_end", "message": {
                     "role": "assistant", "content": [], "provider": provider, "model": model,
                     "stopReason": "stop"}})
@@ -182,24 +200,47 @@ for line in sys.stdin:
                     "provider": provider, "model": model, "stopReason": "stop"}})
                 out({"type": "agent_settled", "aborted": False})
             continue
-        if "第一行必须严格是以下三种之一" in message and isinstance(scenario.get("p3_reviews"), list) and scenario["p3_reviews"]:
+        if "第一行必须严格是以下三种之一" in message and (scenario.get("p3_reviews") or scenario.get("p3_reviews_by_provider")):
             # B2 格式纠正追问：使用同一会话的下一步预设回复
-            steps = scenario["p3_reviews"]
-            step = steps[next_index("review", len(steps))]
+            steps = (scenario.get("p3_reviews_by_provider") or {}).get(provider) or scenario.get("p3_reviews") or []
+            counter = f"review:{provider}" if (scenario.get("p3_reviews_by_provider") or {}).get(provider) else "review"
+            step = steps[next_index(counter, len(steps))]
             text = step.get("text", "REVIEW_VERDICT: PASS")
             out({"type": "message_end", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": text}],
                 "provider": provider, "model": model, "stopReason": "stop"}})
             out({"type": "agent_settled", "aborted": False})
             continue
-        if isinstance(scenario.get("p3_b1_steps"), list) and scenario["p3_b1_steps"] and any(
-                marker in message for marker in ("[Agent Dispatch 任务]", "[Agent Dispatch 返工]",
-                                                 "[Agent Dispatch 验证返工]")):
-            steps = scenario["p3_b1_steps"]
-            step = steps[next_index("b1", len(steps))]
+        _b1_markers = ("[Agent Dispatch 任务]", "[Agent Dispatch 返工]", "[Agent Dispatch 验证返工]")
+        if scenario.get("p3_b1_steps_by_provider"):
+            # 按 provider 脚本化时，续接提示也走脚本（用于验证切换后续接不会重放原任务）
+            _b1_markers = _b1_markers + ("[Agent Dispatch 续接]",)
+        if (scenario.get("p3_b1_steps") or scenario.get("p3_b1_steps_by_provider")) and any(
+                marker in message for marker in _b1_markers):
+            by_provider = scenario.get("p3_b1_steps_by_provider") or {}
+            steps = by_provider.get(provider) or scenario.get("p3_b1_steps") or []
+            counter = f"b1:{provider}" if provider in by_provider else "b1"
+            if "[Agent Dispatch 续接]" in message and provider in by_provider:
+                counter = f"b1:{provider}:resume"
+            step = steps[next_index(counter, len(steps))]
             if step.get("sleep"):
                 time.sleep(float(step["sleep"]))
             emit_p3_files(step.get("write_files") or {}, step.get("symlinks") or {}, step.get("delete_files") or [], step.get("rename_files") or {})
+            do_behavior = step.get("behavior")
+            if do_behavior == "error":
+                out({"type": "message_end", "message": {
+                    "role": "assistant", "content": [], "provider": provider, "model": model,
+                    "stopReason": "error", "errorMessage": step.get("error_message", "provider error")}})
+                out({"type": "agent_settled", "aborted": False})
+                continue
+            if do_behavior == "interrupt_exit":
+                sys.exit(0)
+            if do_behavior == "empty":
+                out({"type": "message_end", "message": {
+                    "role": "assistant", "content": [], "provider": provider, "model": model,
+                    "stopReason": "stop"}})
+                out({"type": "agent_settled", "aborted": False})
+                continue
             text = step.get("final_text", "已完成修复")
             out({"type": "message_end", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": text}],
@@ -207,6 +248,21 @@ for line in sys.stdin:
             out({"type": "agent_settled", "aborted": False})
             continue
         behavior = provider_cfg.get("behavior", "success")
+        if behavior == "error":
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [], "provider": provider, "model": model,
+                "stopReason": "error",
+                "errorMessage": provider_cfg.get("error_message", "provider 服务异常")}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
+        if behavior == "interrupt_exit":
+            sys.exit(0)
+        if behavior == "empty_response":
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [], "provider": provider, "model": model,
+                "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
         if behavior == "ask_question":
             out({"type": "extension_ui_request", "id": "q-fake-1", "method": "select",
                  "title": "产品选择", "options": ["A 方案 — 推荐", "B 方案"]})

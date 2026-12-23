@@ -111,6 +111,11 @@ class P2TestBase(unittest.TestCase):
             "FAKE_PI_SCENARIO": str(self.fake_scenario),
             "FAKE_PI_CATALOG": str(self.fake_catalog),
         })
+        # 模拟 Pi 本地目录显示名（可信版本证据）；缺证据/漂移由专门用例覆盖。
+        self.hub_agent.mkdir(parents=True, exist_ok=True)
+        (self.hub_agent / "models-store.json").write_text(json.dumps({
+            "deepseek": {"models": [{"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash"}]},
+        }), encoding="utf-8")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)

@@ -53,6 +53,7 @@ class WaitSupervisorBase(unittest.TestCase):
             "session_dir": str(self.tmp / "sessions"),
             "routes": {"deepseek-v4.1-flash": [["deepseek", "deepseek-v4.1-flash"]]},
             "paid_fallbacks": {},
+            "paid_providers": [],
             "stall_after_sec": 300.0,
         }), encoding="utf-8")
         self.env = dict(os.environ)
@@ -227,11 +228,14 @@ class WaitSupervisorTests(WaitSupervisorBase):
         for key in ("current_step", "project", "executor", "model", "current_provider",
                     "actual_provider", "actual_model", "session_id", "controller", "created_at",
                     "updated_at", "timed_out", "effective_timeout_sec", "attention_required",
-                    "progress", "supervisor", "last_successful_operation", "switch_trail", "stats"):
+                    "progress", "supervisor", "last_successful_operation", "stats",
+                    "switch_count"):
             self.assertIn(key, snap, f"精简快照缺少核心字段 {key}")
         for omitted in ("user_request", "acceptance", "question_answer", "last_question_answer",
-                        "failure_history", "review_history", "rework_history", "changes"):
-            self.assertNotIn(omitted, snap, f"精简快照不应返回大体积字段 {omitted}")
+                        "failure_history", "review_history", "rework_history", "changes",
+                        "switch_trail"):
+            self.assertNotIn(omitted, snap, f"精简快照不应返回大体积/完整历史字段 {omitted}")
+        self.assertNotIn("switches", snap.get("stats") or {}, "精简快照不应返回嵌套切换明细")
         self.assertIn("get", snap.get("full_snapshot_hint", ""))
 
         sup = snap["supervisor"]
@@ -246,6 +250,7 @@ class WaitSupervisorTests(WaitSupervisorBase):
         full = sched.get(tid)
         self.assertIn("user_request", full)
         self.assertEqual(full.get("compact"), None)
+        self.assertIn("switch_trail", full)
         self.assertIn("supervisor", full)
         final = sched.wait(tid, 5)
         self.assertFalse(final["timed_out"])

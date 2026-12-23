@@ -20,9 +20,9 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 try:
-    from .daemon import config_fingerprint, daemon_socket_path
+    from .daemon import config_fingerprint, daemon_socket_path, unix_connect
 except ImportError:  # run as a script
-    from daemon import config_fingerprint, daemon_socket_path
+    from daemon import config_fingerprint, daemon_socket_path, unix_connect
 
 CONNECTION_ERRORS = (FileNotFoundError, ConnectionRefusedError, BrokenPipeError,
                      ConnectionResetError, TimeoutError)
@@ -37,7 +37,17 @@ TOOL_SPEC = {
     "description": (
         "Local agent dispatcher. A calls this once per task. Actions: "
         "dispatch (fields project, user_request, acceptance, task_type?, allowed_scope?, "
-        "executor?, model?, provider?, provider_order?); "
+        "executor?, model?, provider?, provider_order?, start_provider?); "
+        "model accepts exact ids, fixed shortcuts (configured) or dynamic family shortcuts "
+        "flash/pro/hy which resolve to the newest stable exact model from the start channel's Pi catalog "
+        "and lock that version for the whole task. Composing provider + model is supported: "
+        "`wb-flash`, `wb/flash` or provider + model separately; the provider is the START point and "
+        "failover continues in the allowed order. The separate provider field keeps the legacy "
+        "lock-without-fallback semantics; use start_provider or provider_order for ordered failover. "
+        "provider aliases default: wbg=workbuddy-global, wb=workbuddy, op=opencode-go, ds=deepseek; "
+        "default order wbg wb op ds (ds is paid and requires explicit user approval per task/version). "
+        "If the host has no clear user choice for model/provider/combination, ask the user first before dispatch. "
+        "Omitting model or combination still works for legacy callers. "
         "wait (task_id, timeout_sec) wait for key events/completion/question/decision; "
         "reply (task_id, answer, takeover?, verify_command?) answer a Pi question or a blocked decision option; "
         "when paused on verification_failed/missing/unavailable, pass a corrected verify_command to re-run the "
@@ -54,7 +64,7 @@ TOOL_SPEC = {
         "duration. Only stop waiting when supervisor.recommended_action is done, "
         "handle_attention, or notify_user (or when attention_required/timed_out=False reports a "
         "key event). On timed_out=true for a still running/reviewing/switching/queued task the result is a compact "
-        "snapshot (compact=true); call get for full details. "
+        "snapshot (compact=true) with current_provider and switch_count; call get for full details. "
         "Optional controller identifies the calling host; defaults to a unique id per MCP process. "
         "Always returns JSON text."
     ),
@@ -81,6 +91,7 @@ TOOL_SPEC = {
             "model": {"type": "string"},
             "provider": {"type": "string"},
             "provider_order": {"type": "array", "items": {"type": "string"}},
+            "start_provider": {"type": "string"},
         },
         "required": ["action"],
     },
@@ -104,7 +115,7 @@ def _send_daemon_request(socket_path: Path, action: str, arguments: dict, timeou
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        sock.connect(str(socket_path))
+        unix_connect(sock, socket_path)
         payload = json.dumps({"action": action, "args": arguments}, ensure_ascii=False).encode("utf-8") + b"\n"
         sock.sendall(payload)
         data = b""
