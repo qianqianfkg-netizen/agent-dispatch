@@ -66,16 +66,20 @@ TOOL_SPEC = {
         "explicitly in its very first user-visible output (progress update, question, or final brief) "
         "so the user can query or take over from another host. "
         "WAIT CONTRACT: wait returns timed_out, effective_timeout_sec and attention_required. "
-        "When timed_out=true for a still active running/reviewing/switching/queued task, the result is a "
-        "flat compact snapshot (compact=true): read top-level alive / next_wait_sec / recommended_action / "
-        "phase / summary directly. Otherwise the result is a full snapshot with "
-        "supervisor{alive,phase,delay_reasons,next_wait_sec,recommended_action,summary}: read supervisor.*. "
-        "When compact=true and top-level alive is true (or full snapshot supervisor.alive is true), keep "
-        "calling wait using top-level next_wait_sec (full snapshot: supervisor.next_wait_sec); do NOT "
-        "abandon an active long-running task after a fixed total duration. Only stop waiting when "
-        "recommended_action is done, handle_attention, or notify_user (or when attention_required/timed_out=False "
-        "reports a key event). With compact=true do not call get while it is still progressing, just keep "
-        "waiting with top-level next_wait_sec. "
+        "Actual single wait duration = min(scheduler safety cap 720s, host safety cap); there is no "
+        "scheduler dynamic wait tuning. When timed_out=true for a still active running/reviewing/"
+        "switching/queued task, the result is a flat compact snapshot (compact=true): read top-level "
+        "alive / phase / b1_wait_elapsed_sec / retreat / recommended_action / summary directly; "
+        "otherwise the result is a full snapshot with supervisor{alive,phase,b1_wait_elapsed_sec,"
+        "retreat,recommended_action,summary}. When supervisor.alive is true the task is still "
+        "progressing; with compact=true do not call get while it is still progressing. Two cases where A stops waiting and retreats: "
+        "(1) if the user explicitly said not to wait when dispatching (e.g. 不用等 / 派完先撤 / 后台跑), "
+        "after dispatch returns task_id, show task_id to the user immediately and end the turn, skipping wait; "
+        "(2) after a normal dispatch, wait by the safety cap (e.g. 720s); if wait times out with "
+        "recommended_action=retreat (B1 continuously active over 12 minutes), keep task_id and a brief "
+        "progress note, end waiting, and hand off to the user via Agent Island; if phase=reviewing "
+        "(B2 independent review wrap-up), keep waiting for the final brief instead of retreating. "
+        "Handle recommended_action=handle_attention or notify_user immediately. "
         "Optional controller identifies the calling host; defaults to a unique id per MCP process. "
         "Always returns JSON text."
     ),
@@ -305,7 +309,7 @@ def _max_wait_sec() -> float:
                 return max(0.1, value)
         except (TypeError, ValueError):
             pass
-    return 240.0
+    return 720.0
 
 
 def _timeout_for(action: str, args: dict) -> float:

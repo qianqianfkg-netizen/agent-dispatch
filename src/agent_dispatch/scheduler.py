@@ -57,12 +57,13 @@ DEFAULT_PAID_FALLBACKS: dict[str, list[list[str]]] = {
 DEFAULT_REVIEW_MODELS: list[list[str]] = fo.DEFAULT_REVIEW_MODELS
 COMPLETED_STATUSES = {"completed", "failed", "blocked_needs_decision", "cancelled", "waiting_question"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
-DEFAULT_MAX_WAIT_SEC = 240.0
+DEFAULT_MAX_WAIT_SEC = 720.0
+DEFAULT_B1_RETREAT_SEC = 720.0
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 DEFAULT_MAX_RESULT_CHARS = 1_000_000
 
 def max_wait_sec() -> float:
-    """单次 wait 的安全上限；默认 240s（避开客户端 300s 硬超时），可用环境变量覆盖。"""
+    """单次 wait 的安全上限；默认 720s（对齐 AGY/Codex 780s 宿主超时与 B1 12 分钟撤退阈值），可用环境变量覆盖。"""
     raw = os.environ.get("AGENT_DISPATCH_MAX_WAIT_SEC")
     if raw not in (None, ""):
         try:
@@ -72,6 +73,19 @@ def max_wait_sec() -> float:
         except (TypeError, ValueError):
             pass
     return DEFAULT_MAX_WAIT_SEC
+
+
+def b1_retreat_sec() -> float:
+    """B1 连续活跃自动撤退阈值；默认 720s（12 分钟），可用环境变量覆盖。"""
+    raw = os.environ.get("AGENT_DISPATCH_B1_RETREAT_SEC")
+    if raw not in (None, ""):
+        try:
+            value = float(raw)
+            if value > 0:
+                return max(0.1, value)
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_B1_RETREAT_SEC
 
 
 def max_result_chars() -> int:
@@ -580,6 +594,27 @@ class Scheduler:
                 earlier += 1
         return earlier + 1
 
+    @staticmethod
+    def _b1_cycle_started_at(task: dict[str, Any]) -> float:
+        """本轮无人值守等待起点；旧任务缺字段时按历史回答/启动/创建时间回退。"""
+        raw = task.get("wait_cycle_started_at")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0:
+            return float(raw)
+        for key in ("last_question_answer", "question_answer"):
+            answered = task.get(key)
+            if isinstance(answered, dict):
+                at = answered.get("at")
+                if isinstance(at, (int, float)) and not isinstance(at, bool) and float(at) > 0:
+                    return float(at)
+        stats = task.get("stats") if isinstance(task.get("stats"), dict) else {}
+        started = stats.get("actual_started_at")
+        if isinstance(started, (int, float)) and not isinstance(started, bool) and float(started) > 0:
+            return float(started)
+        created = task.get("created_at")
+        if isinstance(created, (int, float)) and not isinstance(created, bool) and float(created) > 0:
+            return float(created)
+        return time.time()
+
     def _supervisor_of(self, task: dict[str, Any], progress: dict[str, Any] | None = None) -> dict[str, Any]:
         """零模型 Token 消耗的本地监工摘要：只基于已有任务字段与运行期观测推断。"""
         now = time.time()
@@ -589,14 +624,12 @@ class Scheduler:
         decision = task.get("decision") if isinstance(task.get("decision"), dict) else {}
         classification = str(progress.get("classification") or "")
         should_stop = bool(progress.get("should_stop"))
-        limit = max_wait_sec()
         waited = float(progress.get("waited_sec") or 0.0)
         quiet = float(progress.get("quiet_sec") or 0.0)
         p3_stage = str(task.get("p3_stage") or "")
         current_step = str(task.get("current_step") or "")
-        with self._registry_lock:
-            rt = dict(self._runtime.get(task.get("id") or "", {}) or {})
-        active_tools = rt.get("active_tools") or {}
+        b1_elapsed = round(max(0.0, now - self._b1_cycle_started_at(task)), 2)
+        retreat_limit = b1_retreat_sec()
 
         # phase
         if status in ("completed", "failed", "cancelled"):
@@ -633,123 +666,54 @@ class Scheduler:
             alive = False
 
         attention_required = bool(status == "waiting_question" or (status == "blocked_needs_decision" and not queued))
-
-        # delay_reasons：只写真实观测到的数据，不编造
-        reasons: list[str] = []
-        if queued:
-            pos = self._queue_position_of(task)
-            detail = decision.get("detail") or "等待同仓库写入锁"
-            pos_text = f"（当前排第 {pos} 位）" if pos else ""
-            reasons.append(f"正在排队等待同仓写入锁{pos_text}：{detail}")
-        if active_tools:
-            names = sorted({str(v.get("toolName")) for v in active_tools.values() if v.get("toolName")})
-            started = [float(v.get("start_received_at") or 0.0) for v in active_tools.values()]
-            span = ""
-            if started:
-                span = f"，已持续约 {int(max(0.0, time.monotonic() - min(started)))}s"
-            reasons.append(f"工具运行中: {', '.join(names) if names else '未知工具'}{span}")
-        if rt.get("retrying"):
-            reasons.append("模型请求自动重试中")
-        last_op = task.get("last_successful_operation")
-        if isinstance(last_op, dict) and last_op.get("tool"):
-            at = last_op.get("at")
-            age = ""
-            if isinstance(at, (int, float)):
-                age = f"，距今约 {int(max(0.0, now - float(at)))}s"
-            reasons.append(f"最近成功操作: {last_op.get('tool')}{age}")
-        history = task.get("failure_history") if isinstance(task.get("failure_history"), list) else []
-        if history:
-            recent = [item for item in history[-50:]
-                      if isinstance(item, dict) and isinstance(item.get("at"), (int, float))
-                      and now - float(item.get("at")) <= 300]
-            count = len(recent) if recent else len(history)
-            tool = (history[-1] or {}).get("tool") if isinstance(history[-1], dict) else None
-            reasons.append(f"近期发生 {count} 次工具失败并重试" + (f"（最近: {tool}）" if tool else ""))
-        trail = task.get("switch_trail") if isinstance(task.get("switch_trail"), list) else []
-        real_switches = fo.count_real_switches(trail)
-        if real_switches:
-            last = trail[-1] if isinstance(trail[-1], dict) else {}
-            reason_kind = last.get("reason") or "未知原因"
-            reasons.append(f"已发生 {real_switches} 次渠道切换（最近原因: {reason_kind}）")
-        review_rounds = sum(1 for r in (task.get("review_history") or [])
-                            if isinstance(r, dict) and int(r.get("round") or 0) > 0)
-        if review_rounds:
-            reasons.append(f"已进入独立审查（第 {review_rounds} 轮）")
-        rework_rounds = int(task.get("rework_rounds") or 0)
-        if rework_rounds:
-            reasons.append(f"已进入第 {rework_rounds} 轮返工")
-        if status == "waiting_question":
-            title = (task.get("question") or {}).get("title") if isinstance(task.get("question"), dict) else None
-            reasons.append("等待用户回答 Pi 的提问" + (f"：{title}" if title else ""))
-        elif status == "blocked_needs_decision" and not queued:
-            detail = decision.get("detail") or decision.get("reason") or "需要 A 决策"
-            reasons.append(f"任务已暂停等待决策：{detail}")
-        elif status == "reviewing":
-            if phase == "verifying":
-                reasons.append("B1 已完成，正在隔离副本执行快验（或写回前校验）")
-            else:
-                reasons.append("快验已通过，正在独立只读审查中")
-        elif status == "running" and not queued:
-            if classification == "model_retry":
-                reasons.append("模型请求重试中")
-            elif classification == "stalled":
-                reasons.append(f"已静默 {quiet}s，无新事件/工具输出，疑似僵死")
-            elif classification == "disconnected":
-                reasons.append(f"执行器进程已退出且无新事件（静默 {quiet}s）")
-            elif classification == "waiting_model" and not reasons:
-                reasons.append("等待模型响应或事件")
-            elif classification == "long_tool" and not any("工具运行中" in r for r in reasons):
-                reasons.append("长工具运行中")
-        if status in TERMINAL_STATUSES:
-            reasons = []
-        elif not reasons:
-            reasons.append("任务刚起步，等待模型或执行器响应" if waited < 120 else "任务持续推进中")
-
-        # recommended_action / next_wait_sec
-        if status in TERMINAL_STATUSES:
-            action = "done"
-            next_wait = 0
-        elif attention_required:
-            action = "handle_attention"
-            next_wait = 0
-        elif not alive:
-            action = "notify_user"
-            next_wait = 0
-        else:
-            action = "continue_wait"
-            if queued:
-                next_wait = 60 if waited < 60 else 120
-            elif phase == "running" and waited < 120:
-                next_wait = 150
-            else:
-                next_wait = 240
-            next_wait = int(min(float(next_wait), float(limit)))
-            next_wait = max(1, next_wait) if limit >= 1 else 1
-            if phase in ("verifying", "reviewing", "reworking"):
-                next_wait = max(1, int(min(240.0, float(limit))))
-
-        # summary
         pretty = {
             "queued": "排队等待同仓写入锁", "running": "执行中", "verifying": "快验中",
             "reviewing": "独立审查中", "reworking": "返工中", "waiting_question": "等待用户回答",
             "blocked_needs_decision": "等待 A 决策", "completed": "已完成", "failed": "已失败",
             "cancelled": "已取消",
         }.get(phase, phase)
+
+        retreat = False
         if status in TERMINAL_STATUSES:
+            action = "done"
             summary = f"任务{pretty}，无需继续等待。"
         elif attention_required:
-            summary = f"任务{pretty}（{reasons[0] if reasons else '需要人工介入'}），请处理后再继续。"
+            action = "handle_attention"
+            if status == "waiting_question":
+                title = (task.get("question") or {}).get("title") if isinstance(task.get("question"), dict) else None
+                detail = f"等待用户回答 Pi 的提问：{title}" if title else "等待用户回答 Pi 的提问"
+            else:
+                detail = decision.get("detail") or decision.get("reason") or "需要 A 决策"
+            summary = f"任务{pretty}（{detail}），请处理后再继续。"
         elif not alive:
-            summary = f"任务疑似异常（{reasons[0] if reasons else '无进展'}），建议通知用户并核实，不建议继续空等。"
+            action = "notify_user"
+            if classification == "disconnected":
+                detail = f"执行器进程已退出（静默 {quiet}s）"
+            elif classification == "stalled":
+                detail = f"已静默 {quiet}s，无新事件/工具输出，疑似僵死"
+            else:
+                detail = "无进展或异常停止"
+            summary = f"任务疑似异常（{detail}），请通知用户并核实，不建议继续空等。"
+        elif phase == "reviewing":
+            action = "continue_wait"
+            summary = f"任务已进入 B2 独立审查收尾阶段（本轮已耗时约 {int(b1_elapsed)}s），等待最终简报，无需额外调用 get。"
+        elif phase in ("running", "queued", "reworking", "verifying") and b1_elapsed >= retreat_limit:
+            action = "retreat"
+            retreat = True
+            summary = (
+                f"本轮 B1 已连续运行约 {int(b1_elapsed)}s（阈值 {int(retreat_limit)}s）且仍在正常推进（{pretty}），"
+                "建议 A 结束等待并留好 task_id，交由用户通过 Agent Island 关注，"
+                "待需要介入或完工时再唤起 A。"
+            )
         else:
-            tail = "；".join(reasons[:3])
-            summary = f"任务仍在推进（{pretty}，已耗时约 {int(waited)}s）：{tail}；建议继续 wait 约 {next_wait}s。"
+            action = "continue_wait"
+            summary = f"任务仍在推进（{pretty}，本轮已耗时约 {int(b1_elapsed)}s），无需额外调用 get。"
 
         return {
             "alive": bool(alive),
             "phase": phase,
-            "delay_reasons": reasons,
-            "next_wait_sec": int(next_wait),
+            "b1_wait_elapsed_sec": b1_elapsed,
+            "retreat": bool(retreat),
             "recommended_action": action,
             "summary": summary,
         }
@@ -2167,9 +2131,13 @@ class Scheduler:
             if snap.get("status") not in ("completed", "failed", "cancelled"):
                 sup = snap.get("supervisor") or {}
                 snap["wait_hint"] = (
-                    "wait 超时返回时：若 compact=true，这是扁平精简快照，直接读顶层 alive / next_wait_sec / "
-                    "recommended_action；完整快照才读 supervisor。活跃任务按顶层 next_wait_sec（完整快照按 "
-                    "supervisor.next_wait_sec）继续 wait，不要按固定总时长放弃活跃长任务。"
+                    "实际单次 wait 时长 = min(调度器安全上限 720s, 宿主安全上限)，不再动态调时。"
+                    "两种结束等待撤退情形：1) 若用户派活时明示不用等（如“不用等 / 派完先撤 / 后台跑”），"
+                    "拿到 task_id 后直接展示 task_id 并结束回合，跳过 wait；"
+                    "2) 正常派活后按安全上限（如 720s，单轮即可覆盖 B1 12 分钟窗口）等待，若 wait 超时且 recommended_action=retreat"
+                    "（B1 连续运行超 12 分钟），直接留好 task_id 与简短进度并结束等待，"
+                    "交由用户通过 Agent Island 关注；若 phase=reviewing（B2 审查收尾）则继续等完最终简报；"
+                    "遇 handle_attention 或 notify_user 立即处理。compact=true 时读顶层字段，无需额外调用 get。"
                 )
                 if sup.get("recommended_action") == "handle_attention":
                     snap["wait_hint"] += " 当前已需人工介入（waiting_question / blocked_needs_decision），请先处理。"
@@ -2271,6 +2239,7 @@ class Scheduler:
             "switch_trail": [], "tried_providers": [], "provider_plan": [],
             "last_successful_operation": None, "current_step": "resolving_provider",
             "created_at": _now(), "updated_at": _now(),
+            "wait_cycle_started_at": _now(),
         }
         self._init_stats(task)
         if thinking_error is not None:
@@ -2399,11 +2368,12 @@ class Scheduler:
                 "phase": sup.get("phase"),
                 "alive": bool(sup.get("alive")),
                 "waited_sec": progress.get("waited_sec"),
+                "b1_wait_elapsed_sec": sup.get("b1_wait_elapsed_sec"),
+                "retreat": bool(sup.get("recommended_action") == "retreat"),
                 "current_provider": snap.get("current_provider"),
                 "switch_count": snap.get("switch_count", 0),
-                "next_wait_sec": sup.get("next_wait_sec"),
                 "recommended_action": sup.get("recommended_action"),
-                "summary": "任务正常推进中，请按 next_wait_sec 续等，无需额外调用 get",
+                "summary": sup.get("summary"),
                 "timed_out": True,
                 "effective_timeout_sec": round(float(effective_timeout), 3),
                 "attention_required": False,
@@ -2532,13 +2502,19 @@ class Scheduler:
             answered = {"question": answered_question, "answer": answer, "at": _now()}
             task["question_answer"] = answered
             task["last_question_answer"] = answered
+            task["wait_cycle_started_at"] = _now()
             task["status"] = "running"
             task["current_step"] = "running"
             self._save(task)
             self._drive(task)
             return self._snapshot(task)
         if task["status"] == "blocked_needs_decision":
-            return self._handle_decision(task, str(answer), verify_command=verify_command)
+            result = self._handle_decision(task, str(answer), verify_command=verify_command)
+            if task.get("status") not in ("blocked_needs_decision", "cancelled", "failed", "completed"):
+                task["wait_cycle_started_at"] = _now()
+                self._save(task)
+                result = self._snapshot(task)
+            return result
         return self._reply_rejected(task_id, task)
 
     def _handle_decision(self, task: dict[str, Any], answer: str,

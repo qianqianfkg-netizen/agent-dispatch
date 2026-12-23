@@ -163,6 +163,7 @@ class P3Scheduler(Scheduler):
                         return None
                     args = copy.deepcopy(task.pop("queued_args"))
                     task["dequeued_at"] = _now()
+                    task["wait_cycle_started_at"] = _now()
                     task["decision"] = None
                     task["status"] = "created"
                     task["current_step"] = "resolving_provider"

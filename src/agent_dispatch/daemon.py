@@ -194,7 +194,7 @@ class DaemonServer:
 
     def _connection_timeout(self) -> float:
         raw = os.environ.get("AGENT_DISPATCH_MAX_WAIT_SEC")
-        limit = 240.0
+        limit = 720.0
         if raw not in (None, ""):
             try:
                 value = float(raw)
