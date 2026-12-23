@@ -167,7 +167,7 @@ def diff_evidence_text(repo: Path, changes: dict, baseline: dict | None = None,
         except UnicodeDecodeError as exc:
             raise EvidenceUnavailable(f"{rel} 不是可审查的 UTF-8 文本") from exc
         lines = difflib.unified_diff(old.splitlines(True), new.splitlines(True),
-                                     fromfile=rel + " (baseline)", tofile=rel + " (now)", n=0)
+                                     fromfile=rel + " (baseline)", tofile=rel + " (now)", n=3)
         delta = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
                         for line in lines)
         if not delta:

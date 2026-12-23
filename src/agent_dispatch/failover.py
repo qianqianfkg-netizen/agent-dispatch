@@ -225,35 +225,38 @@ def verify_equivalence(provider: str, mapped_model: str, canonical: str,
     expect_version = entry.get("expect_version")
     expect_name = entry.get("expect_name")
     canonical_version = parse_version(canonical) if any(ch.isdigit() for ch in canonical) else None
-    if expect_version and canonical_version is not None:
+    if not expect_version:
+        if canonical_version is None:
+            return False, "mapping_expect_version_missing"
+        expect_version = ".".join(map(str, canonical_version))
+    elif canonical_version is not None:
         if version_key(".".join(map(str, canonical_version))) != version_key(str(expect_version)):
             return False, "mapping_canonical_version_mismatch"
-    # 1) 若映射后的 model id 自带版本号，必须与期望版本一致
     id_version = parse_version(mapped_model) if any(ch.isdigit() for ch in mapped_model) else None
-    if id_version is not None and expect_version:
-        if version_key(".".join(map(str, id_version))) != version_key(str(expect_version)):
-            return False, "mapping_id_version_mismatch"
-    # 2) 有显示名元数据时严格核对显示名版本/名称与稳定性
+    name_version = parse_version(display_name) if display_name and any(ch.isdigit() for ch in display_name) else None
+    expect_key = version_key(str(expect_version))
+    id_ok = id_version is not None and version_key(".".join(map(str, id_version))) == expect_key
+    name_ok = name_version is not None and version_key(".".join(map(str, name_version))) == expect_key
+    # 若映射后的 model id 自带版本号，必须与期望版本一致
+    if id_version is not None and not id_ok:
+        return False, "mapping_id_version_mismatch"
+    # 有显示名元数据时严格核对显示名版本/名称与稳定性
     if display_name:
         normalized = _normalize_name(display_name)
         if has_unstable_marker(display_name):
-            # 允许 expect_name 本身显式包含同名稳定词（如 free 不是变体），其余拒绝
             if not (expect_name and normalized == _normalize_name(expect_name)):
                 return False, "mapping_display_unstable"
         if expect_name and normalized != _normalize_name(expect_name):
-            # 名称漂移但版本仍一致时也拒绝，防止别名指向了别的型号
             return False, "mapping_display_drift"
-        name_version = parse_version(display_name)
-        if expect_version and name_version is not None:
-            if version_key(".".join(map(str, name_version))) != version_key(str(expect_version)):
+        if name_version is not None:
+            if not name_ok:
                 return False, "mapping_display_version_mismatch"
-        elif expect_version and name_version is None:
+        else:
             return False, "mapping_display_version_unknown"
-    elif expect_version and id_version is None:
-        # 既无显示名证据、id 也不带版本：无法确认别名当前指向哪个版本，必须拒绝。
+    elif id_version is None or not id_ok:
+        # 既无显示名证据、id 也不带可信版本：无法确认别名当前指向哪个版本，必须拒绝。
         return False, "mapping_version_unverified"
     return True, "verified"
-
 
 def channel_model_for(provider: str, canonical: str, rows: set[tuple[str, str]],
                       equivalents: dict[str, list[dict[str, Any]]] | None,
@@ -401,7 +404,8 @@ def review_channel_failure(review: dict[str, Any]) -> tuple[bool, str]:
     """独立只读审查：仅渠道类错误/空响应允许换同款 Provider；中断/越权/会话无效不切换。"""
     if not isinstance(review, dict):
         return False, ""
-    if review.get("session_invalid") or review.get("skill_invalid") or review.get("aborted"):
+    if (review.get("session_invalid") or review.get("skill_invalid") or review.get("aborted")
+            or review.get("timeout_reason")):
         return False, ""
     error = review.get("error")
     if error:

@@ -20,9 +20,9 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 try:
-    from .daemon import config_fingerprint, daemon_socket_path, unix_connect
+    from .daemon import config_fingerprint, daemon_socket_path
 except ImportError:  # run as a script
-    from daemon import config_fingerprint, daemon_socket_path, unix_connect
+    from daemon import config_fingerprint, daemon_socket_path
 
 CONNECTION_ERRORS = (FileNotFoundError, ConnectionRefusedError, BrokenPipeError,
                      ConnectionResetError, TimeoutError)
@@ -37,7 +37,8 @@ TOOL_SPEC = {
     "description": (
         "Local agent dispatcher. A calls this once per task. Actions: "
         "dispatch (fields project, user_request, acceptance, task_type?, allowed_scope?, "
-        "executor?, model?, provider?, provider_order?, start_provider?); "
+        "executor?, model?, provider?, provider_order?, start_provider?, thinking?); "
+        "thinking optionally overrides the Pi reasoning level (off/minimal/low/medium/high/xhigh/max); "
         "model accepts exact ids, fixed shortcuts (configured) or dynamic family shortcuts "
         "flash/pro/hy which resolve to the newest stable exact model from the start channel's Pi catalog "
         "and lock that version for the whole task. Composing provider + model is supported: "
@@ -57,14 +58,17 @@ TOOL_SPEC = {
         "REQUIRED: as soon as dispatch returns a task_id, the caller MUST show that task_id "
         "explicitly in its very first user-visible output (progress update, question, or final brief) "
         "so the user can query or take over from another host. "
-        "WAIT CONTRACT: wait returns timed_out, effective_timeout_sec, attention_required and "
-        "supervisor{alive,phase,delay_reasons,next_wait_sec,recommended_action,summary}. "
-        "When wait times out and supervisor.alive is true, keep calling wait using "
-        "supervisor.next_wait_sec; do NOT abandon an active long-running task after a fixed total "
-        "duration. Only stop waiting when supervisor.recommended_action is done, "
-        "handle_attention, or notify_user (or when attention_required/timed_out=False reports a "
-        "key event). On timed_out=true for a still running/reviewing/switching/queued task the result is a compact "
-        "snapshot (compact=true) with current_provider and switch_count; call get for full details. "
+        "WAIT CONTRACT: wait returns timed_out, effective_timeout_sec and attention_required. "
+        "When timed_out=true for a still active running/reviewing/switching/queued task, the result is a "
+        "flat compact snapshot (compact=true): read top-level alive / next_wait_sec / recommended_action / "
+        "phase / summary directly. Otherwise the result is a full snapshot with "
+        "supervisor{alive,phase,delay_reasons,next_wait_sec,recommended_action,summary}: read supervisor.*. "
+        "When compact=true and top-level alive is true (or full snapshot supervisor.alive is true), keep "
+        "calling wait using top-level next_wait_sec (full snapshot: supervisor.next_wait_sec); do NOT "
+        "abandon an active long-running task after a fixed total duration. Only stop waiting when "
+        "recommended_action is done, handle_attention, or notify_user (or when attention_required/timed_out=False "
+        "reports a key event). With compact=true do not call get while it is still progressing, just keep "
+        "waiting with top-level next_wait_sec. "
         "Optional controller identifies the calling host; defaults to a unique id per MCP process. "
         "Always returns JSON text."
     ),
@@ -92,6 +96,8 @@ TOOL_SPEC = {
             "provider": {"type": "string"},
             "provider_order": {"type": "array", "items": {"type": "string"}},
             "start_provider": {"type": "string"},
+            "thinking": {"type": "string",
+                         "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]},
         },
         "required": ["action"],
     },
@@ -115,7 +121,7 @@ def _send_daemon_request(socket_path: Path, action: str, arguments: dict, timeou
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        unix_connect(sock, socket_path)
+        sock.connect(str(socket_path))
         payload = json.dumps({"action": action, "args": arguments}, ensure_ascii=False).encode("utf-8") + b"\n"
         sock.sendall(payload)
         data = b""
@@ -277,7 +283,7 @@ def _max_wait_sec() -> float:
                 return max(0.1, value)
         except (TypeError, ValueError):
             pass
-    return 300.0
+    return 240.0
 
 
 def _timeout_for(action: str, args: dict) -> float:

@@ -13,8 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HUB = Path("/Users/qianqian/Workspace/plugins/pi-workbuddy-hub")
 MCP_SERVER = ROOT / "src" / "agent_dispatch" / "mcp_server.py"
+FAKE_HUB_QUERY = ROOT / "tests" / "fake_hub_query.py"
 FAKE_PI = ROOT / "tests" / "fake_pi.py"
 PY = sys.executable
 
@@ -94,9 +94,12 @@ class P2TestBase(unittest.TestCase):
         self.pi_wrapper = self.tmp / "pi-wrapper.sh"
         self.pi_wrapper.write_text(f'#!/bin/sh\nexec {PY} {FAKE_PI} "$@"\n', encoding="utf-8")
         self.pi_wrapper.chmod(0o755)
+        self.hub_fixture = self.tmp / "hub-fixture.json"
         self.config_path = self.tmp / "config.json"
         self.config_path.write_text(json.dumps({
             "pi_bin": str(self.pi_wrapper),
+            "node_bin": PY,
+            "hub_query_script": str(FAKE_HUB_QUERY),
             "session_dir": str(self.sessions_dir),
         }), encoding="utf-8")
         self.fake_catalog.write_text(json.dumps(DEFAULT_CATALOG), encoding="utf-8")
@@ -110,6 +113,7 @@ class P2TestBase(unittest.TestCase):
             "FAKE_PI_STATE_DIR": str(self.fake_state),
             "FAKE_PI_SCENARIO": str(self.fake_scenario),
             "FAKE_PI_CATALOG": str(self.fake_catalog),
+            "FAKE_HUB_FIXTURE": str(self.hub_fixture),
         })
         # 模拟 Pi 本地目录显示名（可信版本证据）；缺证据/漂移由专门用例覆盖。
         self.hub_agent.mkdir(parents=True, exist_ok=True)
@@ -124,28 +128,23 @@ class P2TestBase(unittest.TestCase):
         self.fake_scenario.write_text(json.dumps(scenario), encoding="utf-8")
 
     def seed_hub(self, mode: str) -> None:
-        code = f"""
-import {{ saveBookAccount }} from '{(HUB / 'src' / 'accounts.ts').as_posix()}'
-import {{ recordProbeFailure }} from '{(HUB / 'src' / 'pool-store.ts').as_posix()}'
-const mode = {json.dumps(mode)}
-const now = Date.now()
-const retry = now + 24 * 3600 * 1000
-const mk = (uid, domain) => saveBookAccount({{ accessToken: 't-' + uid, refreshToken: 'r-' + uid,
-  expiresAtMs: now + 30 * 86400000, domain, uid, nickname: uid }})
-const globals = ['g1','g2','g3'].map(u => mk(u, 'www.workbuddy.ai'))
-const cns = ['c1','c2','c3'].map(u => mk(u, 'workbuddy.cn'))
-if (mode === 'global_unavailable' || mode === 'all_unavailable') {{
-  for (const id of globals) recordProbeFailure({{ id, domain: 'www.workbuddy.ai' }},
-    {{ scope: 'account', outcome: 'out-of-credit', atMs: now - 1000, retryAtMs: retry, retryBasis: 'upstream' }})
-}}
-if (mode === 'all_unavailable') {{
-  for (const id of cns) recordProbeFailure({{ id, domain: 'workbuddy.cn' }},
-    {{ scope: 'account', outcome: 'out-of-credit', atMs: now - 1000, retryAtMs: retry, retryBasis: 'upstream' }})
-}}
-"""
-        proc = subprocess.run(["node", "--input-type=module", "-e", code], cwd=str(self.tmp), env=self.env,
-                              capture_output=True, text=True, timeout=60)
-        self.assertEqual(proc.returncode, 0, f"seed hub failed: {proc.stderr}")
+        """写入测试本地 Hub fixture（不访问宿主真实插件代码或数据）。"""
+        now_ms = int(time.time() * 1000)
+        retry_at = now_ms + 24 * 3600 * 1000
+        providers = {
+            "workbuddy": {"status": "available", "tryableAccounts": 3, "totalAccounts": 3, "reasons": []},
+            "workbuddy-global": {"status": "available", "tryableAccounts": 3, "totalAccounts": 3, "reasons": []},
+        }
+        unavailable = {
+            "status": "unavailable", "tryableAccounts": 0, "totalAccounts": 3,
+            "reasons": [{"category": "quota_exhausted", "count": 3}],
+            "earliestRetryAtMs": retry_at,
+        }
+        if mode in ("global_unavailable", "all_unavailable"):
+            providers["workbuddy-global"] = dict(unavailable)
+        if mode == "all_unavailable":
+            providers["workbuddy"] = dict(unavailable)
+        self.hub_fixture.write_text(json.dumps({"providers": providers}), encoding="utf-8")
 
     def fake_starts(self) -> list[dict]:
         if not self.fake_log.exists():

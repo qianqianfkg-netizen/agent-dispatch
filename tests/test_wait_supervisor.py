@@ -147,6 +147,8 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertIn("task_id", hint)
         self.assertIn("wait_hint", snap)
         self.assertIn("next_wait_sec", snap["wait_hint"])
+        self.assertIn("compact=true", snap["wait_hint"])
+        self.assertIn("顶层", snap["wait_hint"])
         # 既有字段保持兼容
         for key in ("id", "task_id", "status", "project", "user_request", "acceptance", "progress"):
             self.assertIn(key, snap)
@@ -159,14 +161,16 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertIn("next_wait_sec", desc)
         self.assertIn("do NOT abandon", desc)
 
-    def test_default_wait_cap_is_300_and_configurable(self) -> None:
+    def test_default_wait_cap_is_240_and_configurable(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AGENT_DISPATCH_MAX_WAIT_SEC", None)
-            self.assertEqual(DEFAULT_MAX_WAIT_SEC, 300.0)
-            self.assertEqual(max_wait_sec(), 300.0)
-            self.assertEqual(mcp_server._timeout_for("wait", {"timeout_sec": 300}), 330.0)
+            self.assertEqual(DEFAULT_MAX_WAIT_SEC, 240.0)
+            self.assertEqual(max_wait_sec(), 240.0)
+            self.assertEqual(mcp_server._max_wait_sec(), 240.0)
+            self.assertEqual(mcp_server._timeout_for("wait", {"timeout_sec": 300}), 270.0)
             self.assertGreaterEqual(mcp_server._timeout_for("wait", {"timeout_sec": 999}),
-                                    300.0 + 30.0)
+                                    240.0 + 30.0)
+            self.assertLess(mcp_server._timeout_for("wait", {"timeout_sec": 240}), 300.0)
             self.assertGreaterEqual(mcp_server._timeout_for("get", {}), 330.0)
         with mock.patch.dict(os.environ, {"AGENT_DISPATCH_MAX_WAIT_SEC": "1200"}):
             self.assertEqual(max_wait_sec(), 1200.0)
@@ -201,7 +205,7 @@ class WaitSupervisorTests(WaitSupervisorBase):
         # 默认上限下请求超过 120s 不会被静默截到 120
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AGENT_DISPATCH_MAX_WAIT_SEC", None)
-            self.assertEqual(max_wait_sec(), 300.0)
+            self.assertEqual(max_wait_sec(), 240.0)
             sched2 = self.make_scheduler()
             self.write_task(self.base_task(
                 "t-early", "waiting_question",
@@ -209,8 +213,8 @@ class WaitSupervisorTests(WaitSupervisorBase):
             early = sched2.wait("t-early", 300)
             self.assertFalse(early["timed_out"])
             self.assertTrue(early["attention_required"])
-            self.assertEqual(early["effective_timeout_sec"], 300.0,
-                             "请求 300s 不得被静默截到 120s")
+            self.assertEqual(early["effective_timeout_sec"], 240.0,
+                             "请求 300s 应被安全上限 240s 截断，不得超过客户端 300s 硬超时")
 
     def test_timeout_running_returns_compact_snapshot_with_supervisor(self) -> None:
         self.set_scenario({"providers": {"deepseek": {"behavior": "long_tool", "duration": 1.5,
@@ -223,35 +227,43 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertTrue(snap["timed_out"])
         self.assertFalse(snap["attention_required"])
         self.assertEqual(snap["task_id"], tid)
-        self.assertEqual(snap["id"], tid)
         self.assertEqual(snap["status"], "running")
-        for key in ("current_step", "project", "executor", "model", "current_provider",
-                    "actual_provider", "actual_model", "session_id", "controller", "created_at",
-                    "updated_at", "timed_out", "effective_timeout_sec", "attention_required",
-                    "progress", "supervisor", "last_successful_operation", "stats",
-                    "switch_count"):
-            self.assertIn(key, snap, f"精简快照缺少核心字段 {key}")
-        for omitted in ("user_request", "acceptance", "question_answer", "last_question_answer",
+        self.assertEqual(snap["phase"], "running")
+        self.assertTrue(snap["alive"])
+        self.assertGreaterEqual(snap["waited_sec"], 0)
+        self.assertEqual(snap["current_provider"], "deepseek")
+        self.assertEqual(snap["switch_count"], 0)
+        self.assertGreater(snap["next_wait_sec"], 0)
+        self.assertLessEqual(snap["next_wait_sec"], 240)
+        self.assertEqual(snap["recommended_action"], "continue_wait")
+        self.assertIn("任务正常推进中", snap["summary"])
+        self.assertIn("next_wait_sec", snap["summary"])
+        self.assertIn("无需额外调用 get", snap["summary"])
+        self.assertEqual(set(snap) - {"last_switch"}, {
+            "task_id", "status", "phase", "alive", "waited_sec", "current_provider",
+            "switch_count", "next_wait_sec", "recommended_action", "summary", "timed_out",
+            "effective_timeout_sec", "attention_required", "compact"})
+        for omitted in ("id", "project", "current_step", "executor", "model", "current_model",
+                        "actual_provider", "actual_model", "session_id", "controller", "created_at",
+                        "updated_at", "progress", "supervisor", "last_successful_operation", "stats",
+                        "user_request", "acceptance", "question_answer", "last_question_answer",
                         "failure_history", "review_history", "rework_history", "changes",
-                        "switch_trail"):
-            self.assertNotIn(omitted, snap, f"精简快照不应返回大体积/完整历史字段 {omitted}")
-        self.assertNotIn("switches", snap.get("stats") or {}, "精简快照不应返回嵌套切换明细")
-        self.assertIn("get", snap.get("full_snapshot_hint", ""))
-
-        sup = snap["supervisor"]
-        self.assertTrue(sup["alive"], sup)
-        self.assertEqual(sup["phase"], "running")
-        self.assertEqual(sup["recommended_action"], "continue_wait")
-        self.assertGreater(sup["next_wait_sec"], 0)
-        self.assertLessEqual(sup["next_wait_sec"], 300)
-        self.assertTrue(any("工具运行中" in r for r in sup["delay_reasons"]), sup)
-        self.assertIn("任务仍在推进", sup["summary"])
+                        "switch_trail", "full_snapshot_hint"):
+            self.assertNotIn(omitted, snap, f"精简快照不应返回字段 {omitted}")
+        self.assertLessEqual(len(json.dumps(snap, ensure_ascii=False)), 450,
+                             f"精简快照过长: {json.dumps(snap, ensure_ascii=False)}")
 
         full = sched.get(tid)
         self.assertIn("user_request", full)
         self.assertEqual(full.get("compact"), None)
         self.assertIn("switch_trail", full)
         self.assertIn("supervisor", full)
+        sup = full["supervisor"]
+        self.assertTrue(sup["alive"], sup)
+        self.assertEqual(sup["phase"], "running")
+        self.assertEqual(sup["recommended_action"], "continue_wait")
+        self.assertTrue(any("工具运行中" in r for r in sup["delay_reasons"]), sup)
+        self.assertIn("任务仍在推进", sup["summary"])
         final = sched.wait(tid, 5)
         self.assertFalse(final["timed_out"])
         self.assertFalse(final.get("compact"))
@@ -274,20 +286,26 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertFalse(snap["attention_required"])
         self.assertTrue(snap.get("compact"), snap)
         self.assertEqual(snap["status"], "reviewing")
-        for omitted in ("user_request", "acceptance", "review_history", "changes", "verification"):
+        self.assertEqual(snap["phase"], "reviewing")
+        self.assertEqual(snap["recommended_action"], "continue_wait")
+        for omitted in ("user_request", "acceptance", "review_history", "changes", "verification",
+                        "progress", "supervisor", "stats"):
             self.assertNotIn(omitted, snap, f"审查期间超时不应返回大字段 {omitted}")
-        self.assertIn("get", snap.get("full_snapshot_hint", ""))
-        self.assertEqual(snap["supervisor"]["recommended_action"], "continue_wait")
+        self.assertIn("无需额外调用 get", snap.get("summary", ""))
         full = sched.get("t-reviewing")
         self.assertIn("user_request", full)
+        self.assertEqual(full["supervisor"]["recommended_action"], "continue_wait")
 
         switching = self.base_task("t-switching", "switching", current_step="switching_provider",
-                                   switch_trail=[{"reason": "pool_unavailable"}])
+                                   switch_trail=[{"from_provider": "a", "to_provider": "b",
+                                                  "reason": "pool_unavailable", "phase": "b1"}])
         self.write_task(switching)
         snap2 = sched.wait("t-switching", 0.2)
         self.assertTrue(snap2["timed_out"], snap2)
         self.assertTrue(snap2.get("compact"), snap2)
         self.assertEqual(snap2["status"], "switching")
+        self.assertEqual(snap2["switch_count"], 1)
+        self.assertEqual(snap2["last_switch"]["to_provider"], "b")
         self.assertNotIn("user_request", snap2)
 
     def test_tool_spec_documents_reply_verify_command_and_compact_states(self) -> None:
@@ -295,6 +313,30 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertIn("verify_command", desc)
         self.assertIn("reviewing/switching", desc)
         self.assertIn("verify_command", mcp_server.TOOL_SPEC["inputSchema"]["properties"])
+        self.assertIn("thinking", desc)
+        self.assertIn("thinking", mcp_server.TOOL_SPEC["inputSchema"]["properties"])
+        self.assertEqual(mcp_server.TOOL_SPEC["inputSchema"]["properties"]["thinking"]["enum"],
+                         ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+
+    def test_daemon_socket_path_fast_fails_when_tmp_unwritable_and_path_too_long(self) -> None:
+        very_long_state = self.tmp / ("y" * 120)
+        with mock.patch.object(daemon_mod, "_private_tmp_dir", side_effect=OSError("tmp readonly")):
+            with self.assertRaises(RuntimeError) as ctx:
+                daemon_mod.daemon_socket_path(very_long_state)
+        self.assertIn("103", str(ctx.exception))
+
+    def test_daemon_removes_chdir_socket_patch_and_keeps_short_path_fallback(self) -> None:
+        import inspect
+        source = inspect.getsource(daemon_mod)
+        self.assertNotIn("os.chdir", source)
+        self.assertFalse(hasattr(daemon_mod, "unix_bind"))
+        self.assertFalse(hasattr(daemon_mod, "unix_connect"))
+        short = daemon_mod.daemon_socket_path(self.tmp / "s")
+        self.assertTrue(str(short).endswith("daemon.sock"))
+        long_state = self.tmp / ("x" * 70)
+        fallback = daemon_mod.daemon_socket_path(long_state)
+        self.assertLess(len(str(fallback).encode("utf-8")), 103)
+        self.assertNotEqual(fallback, long_state.resolve() / "daemon.sock")
 
     def test_wait_early_wakes_on_waiting_question_with_attention_fields(self) -> None:
         import threading
@@ -379,13 +421,12 @@ class WaitSupervisorTests(WaitSupervisorBase):
         self.assertTrue(snap["timed_out"])
         self.assertFalse(snap["attention_required"])
         self.assertTrue(snap.get("compact"), snap)
-        self.assertEqual(snap.get("queue_position"), 1)
         self.assertNotIn("user_request", snap)
-        sup = snap["supervisor"]
-        self.assertTrue(sup["alive"])
-        self.assertEqual(sup["phase"], "queued")
-        self.assertEqual(sup["recommended_action"], "continue_wait")
-        self.assertGreater(sup["next_wait_sec"], 0)
+        self.assertEqual(snap["phase"], "queued")
+        self.assertTrue(snap["alive"])
+        self.assertEqual(snap["recommended_action"], "continue_wait")
+        self.assertGreater(snap["next_wait_sec"], 0)
+        self.assertLessEqual(snap["next_wait_sec"], 240)
 
     def test_active_long_task_never_stops_by_total_duration(self) -> None:
         self.set_scenario({"providers": {"deepseek": {"behavior": "long_tool", "duration": 1.2,
@@ -403,12 +444,16 @@ class WaitSupervisorTests(WaitSupervisorBase):
             task["rework_rounds"] = 1
             sched._save(task)
         snap = sched.wait(tid, 0.2)
-        sup = snap["supervisor"]
         self.assertTrue(snap["timed_out"])
         self.assertTrue(snap.get("compact"))
+        self.assertTrue(snap["alive"], snap)
+        self.assertEqual(snap["recommended_action"], "continue_wait")
+        self.assertGreater(snap["next_wait_sec"], 0)
+        self.assertLessEqual(snap["next_wait_sec"], 240)
+        self.assertIn("无需额外调用 get", snap["summary"])
+        full = sched.get(tid)
+        sup = full["supervisor"]
         self.assertTrue(sup["alive"], sup)
-        self.assertEqual(sup["recommended_action"], "continue_wait")
-        self.assertGreater(sup["next_wait_sec"], 0)
         reasons = "；".join(sup["delay_reasons"])
         self.assertIn("工具失败", reasons)
         self.assertIn("渠道切换", reasons)
@@ -424,6 +469,7 @@ class WaitSupervisorTests(WaitSupervisorBase):
         time.sleep(0.45)
         snap = sched.wait(tid, 0.1)
         self.assertEqual(snap["status"], "running", snap)
+        self.assertFalse(snap.get("compact"), "非活跃任务返回完整快照便于诊断")
         self.assertEqual(snap["progress"]["classification"], "stalled")
         sup = snap["supervisor"]
         self.assertFalse(sup["alive"])

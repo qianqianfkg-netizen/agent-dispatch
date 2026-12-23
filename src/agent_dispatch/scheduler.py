@@ -56,20 +56,12 @@ DEFAULT_PAID_FALLBACKS: dict[str, list[list[str]]] = {
 }
 COMPLETED_STATUSES = {"completed", "failed", "blocked_needs_decision", "cancelled", "waiting_question"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
-DEFAULT_MAX_WAIT_SEC = 300.0
+DEFAULT_MAX_WAIT_SEC = 240.0
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 DEFAULT_MAX_RESULT_CHARS = 1_000_000
-COMPACT_SNAPSHOT_FIELDS = (
-    "id", "task_id", "status", "current_step", "project", "executor", "model",
-    "current_provider", "current_model", "actual_provider", "actual_model", "session_id",
-    "controller", "queue_position", "created_at", "updated_at", "timed_out",
-    "effective_timeout_sec", "attention_required", "progress", "supervisor",
-    "last_successful_operation", "rework_rounds", "switch_trail", "stats",
-    "error", "p3_stage", "queued_at", "dequeued_at", "compact",
-)
-
 
 def max_wait_sec() -> float:
-    """单次 wait 的安全上限；默认 300s，可用 AGENT_DISPATCH_MAX_WAIT_SEC 配置。"""
+    """单次 wait 的安全上限；默认 240s（避开客户端 300s 硬超时），可用环境变量覆盖。"""
     raw = os.environ.get("AGENT_DISPATCH_MAX_WAIT_SEC")
     if raw not in (None, ""):
         try:
@@ -94,6 +86,19 @@ def max_result_chars() -> int:
     return DEFAULT_MAX_RESULT_CHARS
 
 
+def validate_thinking(value: Any, label: str = "thinking") -> str:
+    level = str(value or "").strip().lower()
+    if level not in THINKING_LEVELS:
+        raise ValueError(f"{label} 非法：{value!r}（仅支持 {' / '.join(THINKING_LEVELS)}）")
+    return level
+
+
+def validate_positive_timeout(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+        raise ValueError(f"{label} 必须为正数：{value!r}")
+    return float(value)
+
+
 @dataclass
 class SchedulerConfig:
     state_dir: Path
@@ -102,6 +107,10 @@ class SchedulerConfig:
     hub_query_script: str = HUB_QUERY_SCRIPT
     session_dir: str | None = None
     default_model: str = "deepseek-v4.1-flash"
+    default_thinking: str = "medium"
+    review_thinking: str = "medium"
+    review_idle_timeout_sec: float = 120.0
+    review_total_timeout_sec: float = 360.0
     bugfix_skill_path: str = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
     review_skill_path: str = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
     approval_ttl_sec: float = 300.0
@@ -119,6 +128,12 @@ class SchedulerConfig:
         default_factory=lambda: copy.deepcopy(fo.DEFAULT_MODEL_EQUIVALENTS))
     models_store_path: str | None = None
 
+    def __post_init__(self) -> None:
+        validate_thinking(self.default_thinking, "default_thinking")
+        validate_thinking(self.review_thinking, "review_thinking")
+        validate_positive_timeout(self.review_idle_timeout_sec, "review_idle_timeout_sec")
+        validate_positive_timeout(self.review_total_timeout_sec, "review_total_timeout_sec")
+
     @classmethod
     def load(cls, state_dir: str | Path, config_path: str | None = None) -> "SchedulerConfig":
         cfg = cls(state_dir=Path(state_dir))
@@ -126,10 +141,16 @@ class SchedulerConfig:
             cfg.config_path = str(Path(config_path).expanduser().resolve())
             data = json.loads(Path(config_path).read_text(encoding="utf-8"))
             for key in ("pi_bin", "node_bin", "hub_query_script", "session_dir", "default_model",
+                        "default_thinking", "review_thinking",
+                        "review_idle_timeout_sec", "review_total_timeout_sec",
                         "bugfix_skill_path", "review_skill_path", "approval_ttl_sec", "stall_after_sec",
                         "models_store_path"):
                 if key in data and data[key] is not None:
                     setattr(cfg, key, data[key])
+            validate_thinking(cfg.default_thinking, "default_thinking")
+            validate_thinking(cfg.review_thinking, "review_thinking")
+            validate_positive_timeout(cfg.review_idle_timeout_sec, "review_idle_timeout_sec")
+            validate_positive_timeout(cfg.review_total_timeout_sec, "review_total_timeout_sec")
             if "routes" in data:
                 cfg.routes = data["routes"]
                 cfg.routes_configured = True
@@ -246,6 +267,7 @@ def _compose_prompt(task: dict[str, Any]) -> str:
         f"允许范围: {task.get('allowed_scope') or '项目目录内'}\n"
         "固定规则: 遵守项目 AGENTS.md 与 ~/Workspace/RULES.md；不要执行 git add/commit/push；"
         "不要修改允许范围之外的文件；遇需要决定时提出。完成后给出简明结果与验证证据。"
+        "读文件/搜索代码优先使用原生 read/grep/find 并尽量合并读取，减少零碎 bash 往返。"
     )
 
 
@@ -382,8 +404,8 @@ class Scheduler:
     def _mark_actual_start(self, task: dict[str, Any]) -> None:
         stats_mod.mark_actual_start(task)
 
-    def _record_model_wait(self, task: dict[str, Any], rt: dict[str, Any], received_monotonic: float | None) -> None:
-        stats_mod.record_model_wait(task, rt, received_monotonic)
+    def _record_model_wait(self, task: dict[str, Any], rt: dict[str, Any], received_monotonic: float | None) -> bool:
+        return stats_mod.record_model_wait(task, rt, received_monotonic)
 
     def _record_switch_stats(self, task: dict[str, Any], prev_provider: Any, new_provider: Any,
                              model: Any, reason: str, started_at: float) -> None:
@@ -693,12 +715,11 @@ class Scheduler:
             elif phase == "running" and waited < 120:
                 next_wait = 150
             else:
-                next_wait = 300
+                next_wait = 240
             next_wait = int(min(float(next_wait), float(limit)))
             next_wait = max(1, next_wait) if limit >= 1 else 1
             if phase in ("verifying", "reviewing", "reworking"):
-                next_wait = int(min(300.0, float(limit)))
-                next_wait = max(1, next_wait)
+                next_wait = max(1, int(min(240.0, float(limit))))
 
         # summary
         pretty = {
@@ -825,44 +846,8 @@ class Scheduler:
         return self._catalog_rows(model_request)
 
     def _catalog_all(self) -> set[tuple[str, str]]:
-        """全目录：优先空搜索（真 Pi）；为空时聚合配置里的模型/简写查询词并缓存合并结果。"""
-        rows = self._catalog_rows("")
-        if rows:
-            return rows
-        terms: list[str] = []
-        for key in (self.cfg.routes or {}).keys():
-            if key not in terms:
-                terms.append(str(key))
-            for entry in (self.cfg.routes or {}).get(key) or []:
-                if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[1]) not in terms:
-                    terms.append(str(entry[1]))
-        for key, target in (self.cfg.model_shortcuts or {}).items():
-            if key not in terms:
-                terms.append(str(key))
-            plain = str(target).split(":", 1)[-1]
-            if plain and plain not in terms:
-                terms.append(plain)
-        for entries in (self.cfg.paid_fallbacks or {}).values():
-            for entry in entries or []:
-                if isinstance(entry, (list, tuple)) and len(entry) >= 2 and str(entry[1]) not in terms:
-                    terms.append(str(entry[1]))
-        for entries in (self.cfg.model_equivalents or {}).values():
-            if isinstance(entries, dict):
-                entries = list(entries.values())
-            for entry in entries or []:
-                if isinstance(entry, dict) and entry.get("model") and str(entry["model"]) not in terms:
-                    terms.append(str(entry["model"]))
-        for extra in ("flash", "pro", "hy", str(self.cfg.default_model)):
-            if extra and extra not in terms:
-                terms.append(extra)
-        merged: set[tuple[str, str]] = set()
-        for term in terms:
-            merged |= self._catalog_rows(term)
-        if merged:
-            # 合并结果直接缓存到空查询键上，后续调用免去逐个查询词重复拉子进程
-            with self._registry_lock:
-                self._catalog_cache[""] = (time.time(), merged)
-        return merged
+        """全目录：空搜索一次拉取（真 Pi 与 fake Pi 均支持），不再循环拉起子进程兜底。"""
+        return self._catalog_rows("")
 
     def _model_names(self) -> dict[str, str]:
         """读取 Pi 本地目录显示名（models-store.json），用于核实可信等价映射。"""
@@ -942,10 +927,10 @@ class Scheduler:
         return resolved
 
     def _hub_query(self, provider: str, model: str) -> dict[str, Any]:
-        script = Path(self.cfg.hub_query_script)
-        if not script.exists():
-            return {"status": "error"}
         try:
+            script = Path(self.cfg.hub_query_script)
+            if not script.exists():
+                return {"status": "error"}
             proc = subprocess.run([self.cfg.node_bin, str(script), provider, model], capture_output=True,
                                   text=True, timeout=15)
             if proc.returncode != 0:
@@ -1022,6 +1007,73 @@ class Scheduler:
             return None, "not_authorized_or_model_missing"
         return fo.channel_model_for(provider, canonical, rows, self.cfg.model_equivalents, self._model_names())
 
+    def _hub_skip_entry(self, provider: str, channel_model: str) -> dict[str, Any] | None:
+        if provider not in HUB_PROVIDERS:
+            return None
+        hub = self._hub_query(provider, channel_model)
+        if hub.get("status") != "unavailable":
+            return None
+        entry: dict[str, Any] = {"provider": provider, "reason": "pool_unavailable"}
+        for key in ("earliestRetryAtMs",):
+            if hub.get(key):
+                entry[key] = hub.get(key)
+        if hub.get("reasons"):
+            entry["reasons"] = hub.get("reasons")
+        if hub.get("totalAccounts") is not None:
+            entry["tryableAccounts"] = hub.get("tryableAccounts")
+            entry["totalAccounts"] = hub.get("totalAccounts")
+        return entry
+
+    def _switch_candidate_order(self, task: dict[str, Any]) -> list[str]:
+        plan = [str(entry[0]) for entry in (task.get("provider_plan") or [])
+                if isinstance(entry, (list, tuple)) and entry]
+        entries, _ = self._candidate_entries(task)
+        order = list(plan)
+        for entry in entries:
+            if str(entry[0]) not in order:
+                order.append(str(entry[0]))
+        return order
+
+    @staticmethod
+    def _append_switch_trail(task: dict[str, Any], from_provider: Any, to_provider: Any,
+                             model: Any, reason: str, *, phase: str | None = None,
+                             status: str = "started", extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "from_provider": from_provider, "to_provider": to_provider,
+            "model": model, "reason": reason, "at": _now(),
+        }
+        if phase is not None:
+            entry["phase"] = phase
+        entry["status"] = status
+        if extra:
+            entry.update(extra)
+        task.setdefault("switch_trail", []).append(entry)
+        return entry
+
+    def _requires_write_lock(self, task: dict[str, Any]) -> bool:
+        return True
+
+    def _next_channel_candidate(self, task: dict[str, Any], tried: list[str], skipped: list[dict[str, Any]],
+                                *, order: list[str], resolve_model, provider_allowed) -> tuple[str, str] | None:
+        for candidate in order:
+            if candidate in tried:
+                continue
+            candidate_model, match = resolve_model(candidate)
+            if not candidate_model:
+                if match:
+                    skipped.append({"provider": candidate, "reason": match})
+                continue
+            if not provider_allowed(candidate, candidate_model):
+                skipped.append({"provider": candidate, "reason": "paid_approval_required",
+                                "model": candidate_model})
+                continue
+            hub_skip = self._hub_skip_entry(candidate, candidate_model)
+            if hub_skip is not None:
+                skipped.append(hub_skip)
+                continue
+            return candidate, candidate_model
+        return None
+
     def _candidate_entries(self, task: dict[str, Any]) -> tuple[list[list[Any]], list[dict[str, Any]]]:
         """把所有合法渠道解析成 [provider, channel_model, canonical_model, match, paid] 列表。
 
@@ -1060,17 +1112,10 @@ class Scheduler:
             if paid:
                 # 付费渠道只作为审批选项，绝不在未批准前自动调用
                 continue
-            if provider in HUB_PROVIDERS:
-                hub = self._hub_query(provider, channel_model)
-                if hub.get("status") == "unavailable":
-                    skipped.append({
-                        "provider": provider, "reason": "pool_unavailable",
-                        **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {}),
-                        **({"reasons": hub.get("reasons")} if hub.get("reasons") else {}),
-                        **({"tryableAccounts": hub.get("tryableAccounts"), "totalAccounts": hub.get("totalAccounts")}
-                           if hub.get("totalAccounts") is not None else {}),
-                    })
-                    continue
+            hub_skip = self._hub_skip_entry(provider, channel_model)
+            if hub_skip is not None:
+                skipped.append(hub_skip)
+                continue
             usable.append([provider, channel_model])
         return usable, skipped
 
@@ -1086,17 +1131,10 @@ class Scheduler:
             if (provider, exact_model) not in rows:
                 skipped.append({"provider": provider, "reason": "not_authorized_or_model_missing"})
                 continue
-            if provider in HUB_PROVIDERS:
-                hub = self._hub_query(provider, exact_model)
-                if hub.get("status") == "unavailable":
-                    skipped.append({
-                        "provider": provider, "reason": "pool_unavailable",
-                        **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {}),
-                        **({"reasons": hub.get("reasons")} if hub.get("reasons") else {}),
-                        **({"tryableAccounts": hub.get("tryableAccounts"), "totalAccounts": hub.get("totalAccounts")}
-                           if hub.get("totalAccounts") is not None else {}),
-                    })
-                    continue
+            hub_skip = self._hub_skip_entry(provider, exact_model)
+            if hub_skip is not None:
+                skipped.append(hub_skip)
+                continue
             usable.append([provider, exact_model])
         return usable, skipped
 
@@ -1466,11 +1504,8 @@ class Scheduler:
             return False
         prev_provider = task.get("current_provider")
         if prev_provider and prev_provider != provider:
-            task["switch_trail"].append({
-                "from_provider": prev_provider, "to_provider": provider,
-                "model": model, "reason": "paid_approved", "at": _now(),
-                "phase": "b1", "status": "started",
-            })
+            self._append_switch_trail(task, prev_provider, provider, model,
+                                      "paid_approved", phase="b1")
         task["status"] = "switching"
         task["current_step"] = "switching_provider"
         self._save(task)
@@ -1549,7 +1584,9 @@ class Scheduler:
             self._save(task)
             return
         extra_args = self._extra_pi_args(task)
-        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model, *extra_args]
+        thinking = validate_thinking(task.get("thinking") or self.cfg.default_thinking)
+        args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", exact_model,
+                "--thinking", thinking, *extra_args]
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
         expected_session = task.get("session_id") if resume else None
@@ -1561,7 +1598,7 @@ class Scheduler:
                 self._save(task)
                 return
             args.extend(["--session", expected_session])
-        lock_error = self._acquire_write_lock(task)
+        lock_error = self._acquire_write_lock(task) if self._requires_write_lock(task) else None
         if lock_error is not None:
             task["status"] = "blocked_needs_decision"
             task["current_step"] = "blocked_needs_decision"
@@ -1629,8 +1666,12 @@ class Scheduler:
         failure_sample = None
         for rec in records:
             rtype = rec.get("type")
-            if rtype in ("message_update", "message_end", "tool_execution_start", "auto_retry_start"):
-                self._record_model_wait(task, rt, rec.get("_received_at"))
+            model_event = rtype in ("message_update", "tool_execution_start", "auto_retry_start")
+            if rtype in ("message_start", "message_end"):
+                msg = rec.get("message")
+                model_event = isinstance(msg, dict) and msg.get("role") == "assistant"
+            if model_event and self._record_model_wait(task, rt, rec.get("_received_at")):
+                changed = True
             if rtype == "message_update":
                 usage = rec.get("usage")
                 if isinstance(usage, dict):
@@ -1886,12 +1927,7 @@ class Scheduler:
             tried.add(prev_provider)
         entries, _entry_skipped = self._candidate_entries(task)
         # 以 plan 为优先（已解析的可用顺序），plan 为空时回退到当前配置顺序
-        plan_providers = [str(entry[0]) for entry in (task.get("provider_plan") or [])
-                          if isinstance(entry, (list, tuple)) and entry]
-        order: list[str] = list(plan_providers)
-        for entry in entries:
-            if entry[0] not in order:
-                order.append(str(entry[0]))
+        order = self._switch_candidate_order(task)
         entry_by_provider = {str(entry[0]): entry for entry in entries}
         nxt: list[Any] | None = None
         skipped_runtime: list[dict[str, Any]] = []
@@ -1910,13 +1946,11 @@ class Scheduler:
                     continue
             else:
                 channel_model = str(info[1])
-            if provider in HUB_PROVIDERS:
-                hub = self._hub_query(provider, channel_model)
-                if hub.get("status") == "unavailable":
-                    tried.add(provider)
-                    skipped_runtime.append({"provider": provider, "reason": "pool_unavailable",
-                                             **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")} if hub.get("earliestRetryAtMs") else {})})
-                    continue
+            hub_skip = self._hub_skip_entry(provider, channel_model)
+            if hub_skip is not None:
+                tried.add(provider)
+                skipped_runtime.append(hub_skip)
+                continue
             nxt = [provider, channel_model]
             break
         task["tried_providers"] = sorted(set(task.get("tried_providers") or []) | tried)
@@ -1927,12 +1961,9 @@ class Scheduler:
         # 明确锁定 Provider（旧语义）绝不自动回退
         if nxt is not None and not task.get("locked_provider"):
             new_provider, exact_model = nxt
-            task["switch_trail"].append({
-                "from_provider": prev_provider, "to_provider": new_provider,
-                "model": exact_model, "reason": kind, "at": _now(),
-                "session_id": task.get("session_id"), "phase": task.get("p3_stage") or "b1",
-                "status": "started",
-            })
+            self._append_switch_trail(
+                task, prev_provider, new_provider, exact_model, kind,
+                phase=task.get("p3_stage") or "b1", extra={"session_id": task.get("session_id")})
             task["status"] = "switching"
             task["current_step"] = "switching_provider"
             self._save(task)
@@ -2129,8 +2160,9 @@ class Scheduler:
             if snap.get("status") not in ("completed", "failed", "cancelled"):
                 sup = snap.get("supervisor") or {}
                 snap["wait_hint"] = (
-                    "wait 超时返回且 supervisor.alive 为 true 时，按 supervisor.next_wait_sec 继续 wait；"
-                    "不要按固定总时长放弃活跃长任务。"
+                    "wait 超时返回时：若 compact=true，这是扁平精简快照，直接读顶层 alive / next_wait_sec / "
+                    "recommended_action；完整快照才读 supervisor。活跃任务按顶层 next_wait_sec（完整快照按 "
+                    "supervisor.next_wait_sec）继续 wait，不要按固定总时长放弃活跃长任务。"
                 )
                 if sup.get("recommended_action") == "handle_attention":
                     snap["wait_hint"] += " 当前已需人工介入（waiting_question / blocked_needs_decision），请先处理。"
@@ -2191,12 +2223,21 @@ class Scheduler:
         if isinstance(acceptance, str):
             acceptance = [acceptance]
         controller = str(args.get("controller") or "local")
+        raw_thinking = args.get("thinking")
+        has_thinking_override = raw_thinking not in (None, "")
+        try:
+            thinking = validate_thinking(raw_thinking if has_thinking_override else self.cfg.default_thinking)
+            thinking_error = None
+        except ValueError as exc:
+            thinking = self.cfg.default_thinking
+            thinking_error = str(exc)
         task: dict[str, Any] = {
             "id": task_id, "status": "created", "project": project,
             "user_request": str(args.get("user_request") or ""),
             "acceptance": acceptance or [], "task_type": args.get("task_type") or "general",
             "allowed_scope": args.get("allowed_scope", "项目目录内"), "executor": executor,
-            "model": model, "locked_provider": locked_provider,
+            "model": model, "thinking": thinking if has_thinking_override else None,
+            "locked_provider": locked_provider,
             "start_provider": start_provider if start_only else None,
             "provider_order": order_resolved,
             "current_provider": None, "current_model": None, "actual_provider": None, "actual_model": None,
@@ -2208,6 +2249,12 @@ class Scheduler:
             "created_at": _now(), "updated_at": _now(),
         }
         self._init_stats(task)
+        if thinking_error is not None:
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = thinking_error
+            self._save(task)
+            return self._snapshot(task)
         # 先校验执行器与项目目录，再准备隔离副本（避免非法执行器/不存在目录触发无谓拷贝）
         if task["executor"] != "pi":
             task["status"] = "failed"
@@ -2311,32 +2358,37 @@ class Scheduler:
         if snap.get("status") == "waiting_question" and task.get("question_at") is not None:
             snap["question_at"] = task.get("question_at")
         queued = self._is_queued_task(task)
-        if (timed_out_flag and not attention
+        sup = snap.get("supervisor") or {}
+        if (timed_out_flag and not attention and bool(sup.get("alive"))
                 and (snap.get("status") in ("running", "reviewing", "switching") or queued)):
-            # 超时且任务仍活跃（运行/审查/切换/排队）：精简快照省 Token；完整数据可随时 get
-            compact: dict[str, Any] = {}
-            for key in COMPACT_SNAPSHOT_FIELDS:
-                if key in ("compact", "switch_trail"):
-                    continue
-                if key == "stats" and key in snap:
-                    stats_copy = copy.deepcopy(snap.get("stats"))
-                    if isinstance(stats_copy, dict):
-                        stats_copy.pop("switches", None)
-                    compact[key] = stats_copy
-                elif key in snap:
-                    compact[key] = snap[key]
-                elif key == "queue_position" and queued:
-                    compact[key] = snap.get("queue_position")
-            compact["compact"] = True
-            # 轻量 wait：只给当前渠道与切换次数等必要状态，完整轨迹留给 get
-            compact["current_provider"] = snap.get("current_provider")
-            compact["switch_count"] = snap.get("switch_count", 0)
-            if isinstance(snap.get("switch_trail"), list) and snap["switch_trail"]:
-                last_switch = snap["switch_trail"][-1]
-                if isinstance(last_switch, dict):
-                    compact["last_switch"] = {k: last_switch.get(k) for k in
-                                              ("from_provider", "to_provider", "reason", "result", "phase") if last_switch.get(k) is not None}
-            compact["full_snapshot_hint"] = f"超时且任务仍活跃，已返回精简快照；完整数据请调用 get(task_id={task['id']})"
+            # 超时且任务仍活跃：极简扁平静态快照，直接省 Token；无需再调用 get
+            progress = snap.get("progress") or {}
+            compact: dict[str, Any] = {
+                "task_id": task["id"],
+                "status": snap.get("status"),
+                "phase": sup.get("phase"),
+                "alive": bool(sup.get("alive")),
+                "waited_sec": progress.get("waited_sec"),
+                "current_provider": snap.get("current_provider"),
+                "switch_count": snap.get("switch_count", 0),
+                "next_wait_sec": sup.get("next_wait_sec"),
+                "recommended_action": sup.get("recommended_action"),
+                "summary": "任务正常推进中，请按 next_wait_sec 续等，无需额外调用 get",
+                "timed_out": True,
+                "effective_timeout_sec": round(float(effective_timeout), 3),
+                "attention_required": False,
+                "compact": True,
+            }
+            trail = snap.get("switch_trail")
+            if isinstance(trail, list):
+                real = [item for item in trail if isinstance(item, dict)
+                        and item.get("from_provider") and item.get("to_provider")
+                        and item.get("from_provider") != item.get("to_provider")]
+                if real:
+                    last = real[-1]
+                    compact["last_switch"] = {k: last.get(k) for k in
+                                              ("from_provider", "to_provider", "reason", "phase")
+                                              if last.get(k) is not None}
             return compact
         snap["compact"] = False
         return snap

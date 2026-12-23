@@ -17,17 +17,20 @@ from typing import Any
 if __package__:
     from . import p3_helpers as h, p3_evidence as evidence
     from . import failover as fo
-    from .scheduler import PiRpc, Scheduler, SchedulerConfig, HUB_PROVIDERS, _compose_continuation, _now
+    from .scheduler import (PiRpc, Scheduler, SchedulerConfig, HUB_PROVIDERS,
+                                _compose_continuation, _now, validate_thinking)
 else:
     import p3_helpers as h
     import p3_evidence as evidence
     import failover as fo
-    from scheduler import PiRpc, Scheduler, SchedulerConfig, HUB_PROVIDERS, _compose_continuation, _now
+    from scheduler import (PiRpc, Scheduler, SchedulerConfig, HUB_PROVIDERS,
+                       _compose_continuation, _now, validate_thinking)
 
 BUGFIX_TYPES = {"bugfix", "bug_fix", "bug"}
-REVIEW_TIMEOUT_SEC = 180.0
+DEFAULT_REVIEW_IDLE_TIMEOUT_SEC = 120.0
+DEFAULT_REVIEW_TOTAL_TIMEOUT_SEC = 360.0
 PAUSE_REASONS = {
-    "verification_failed", "verification_missing", "review_skill_missing",
+    "verification_failed", "verification_missing", "verification_environment_error", "review_skill_missing",
     "review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
     "review_session_not_independent", "review_mutated_worktree", "review_no_progress",
     "session_missing", "scope_expansion_required", "rework_no_changes",
@@ -47,8 +50,13 @@ class P3Scheduler(Scheduler):
         self._queue_processing: set[str] = set()
 
     # ------------------------------------------------------------------ write queue
+    def _requires_write_lock(self, task: dict[str, Any]) -> bool:
+        return not task.get("readonly_research")
+
     def _acquire_dispatch_lock(self, task: dict[str, Any], args: dict[str, Any]) -> str | None:
         """在 preflight 拷贝隔离副本前先取仓库写入锁；被占用时保存排队态，不提前拷贝。"""
+        if task.get("readonly_research"):
+            return None
         lock_error = self._acquire_write_lock(task)
         if lock_error is None:
             return None
@@ -228,6 +236,8 @@ class P3Scheduler(Scheduler):
             staging = self._staging.pop(task["id"], None)
             if staging:
                 shutil.rmtree(Path(staging["workdir"]).parent, ignore_errors=True)
+            elif task.get("readonly_research"):
+                shutil.rmtree(self.cfg.state_dir / "work" / task["id"], ignore_errors=True)
         return saved
 
     def _needs_bugfix_skill(self, task: dict[str, Any]) -> bool:
@@ -243,6 +253,8 @@ class P3Scheduler(Scheduler):
             self._resume_workspace(task)
 
     def _resume_workspace(self, task: dict[str, Any]) -> bool:
+        if task.get("readonly_research"):
+            return True
         # 即使进程未重启也重读持久化证据，避免内存副本掩盖元数据丢失。
         staging, error = self._recover_staging(task, require_manifest=True)
         if error is not None:
@@ -251,7 +263,15 @@ class P3Scheduler(Scheduler):
         return staging is not None
 
     # ------------------------------------------------------------------ hooks
+    @staticmethod
+    def _sandbox_executable() -> str | None:
+        if sys.platform != "darwin":
+            return None
+        return shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if Path("/usr/bin/sandbox-exec").exists() else None)
+
     def _prepare_task(self, task: dict[str, Any], args: dict[str, Any]) -> None:
+        task["readonly_research"] = (task.get("task_type") == "research"
+                                     and self._sandbox_executable() is not None)
         task["review_skill"] = h.skill_info(self.cfg.review_skill_path)
         if self._needs_bugfix_skill(task):
             task["bugfix_skill"] = h.skill_info(self.cfg.bugfix_skill_path)
@@ -360,6 +380,10 @@ class P3Scheduler(Scheduler):
         return self._baseline_cache_entries_error(staging, cache)
 
     def _verify_isolation_integrity(self, task: dict[str, Any], staging: dict[str, Any]) -> str | None:
+        for baseline_ref in (task.get("baseline"), staging.get("baseline")):
+            external_error = self._external_baseline_error(task, baseline_ref)
+            if external_error:
+                return external_error
         error = self._verify_baseline_cache(task, staging)
         if error:
             return error
@@ -452,7 +476,15 @@ class P3Scheduler(Scheduler):
                 return None, "隔离工作副本路径不一致，无法恢复"
         except Exception:
             return None, "隔离工作副本路径无效，无法恢复"
+        external_error = self._external_baseline_error(task, task.get("baseline"))
+        if external_error:
+            return None, f"{external_error}，无法恢复"
         baseline = meta.get("baseline")
+        if isinstance(baseline, dict) and baseline.get("external_path"):
+            loaded_baseline, external_error = self._load_external_baseline(task, baseline)
+            if external_error:
+                return None, f"{external_error}，无法恢复"
+            baseline = loaded_baseline
         if not isinstance(baseline, dict) or not isinstance(baseline.get("entries"), dict):
             return None, "隔离基线信息缺失或损坏，无法恢复"
         if not cache_path.is_file():
@@ -496,9 +528,94 @@ class P3Scheduler(Scheduler):
         task["executor_workdir"] = str(workdir)
         return staging, None
 
+    @staticmethod
+    def _store_baseline(task: dict[str, Any], workroot: Path, baseline: dict[str, Any]) -> dict[str, Any]:
+        """非 Git 大快照外置落盘，主任务 JSON 只保留路径与摘要，避免单任务 JSON 膨胀。"""
+        entries = baseline.get("entries") if isinstance(baseline.get("entries"), dict) else {}
+        serialized = json.dumps(baseline, ensure_ascii=False)
+        payload = serialized.encode("utf-8")
+        if not baseline.get("is_git") and (len(entries) > 200 or len(payload) > 64 * 1024):
+            workroot.mkdir(parents=True, exist_ok=True)
+            path = workroot / "baseline.json"
+            tmp = path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
+            tmp.write_text(serialized, encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
+            os.replace(tmp, path)
+            task["baseline"] = {
+                "is_git": False, "head": baseline.get("head"), "external_path": str(path),
+                "entry_count": len(entries), "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "summary": f"non-git baseline externalized: {len(entries)} entries / {len(payload)} bytes",
+            }
+        else:
+            task["baseline"] = baseline
+        return baseline
+
+    def _load_external_baseline(self, task: dict[str, Any], baseline: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        task_id = str(task.get("id") or "")
+        workroot = (self.cfg.state_dir / "work" / task_id).resolve()
+        raw_path = baseline.get("external_path")
+        if not task_id or not isinstance(raw_path, str) or not raw_path:
+            return None, "外置基线缺少有效任务标识或路径记录"
+        try:
+            path = Path(raw_path).expanduser().resolve()
+        except Exception as exc:
+            return None, f"外置基线路径无效: {exc}"
+        if not path.is_relative_to(workroot):
+            return None, f"外置基线路径不在当前任务隔离目录内: {path}"
+        if not path.is_file():
+            return None, f"外置基线文件缺失: {path}"
+        expected = baseline.get("sha256")
+        if not isinstance(expected, str) or len(expected) != 64:
+            return None, "外置基线缺少 sha256 完整性记录"
+        try:
+            payload = path.read_bytes()
+        except OSError as exc:
+            return None, f"外置基线无法读取: {exc}"
+        actual = hashlib.sha256(payload).hexdigest()
+        if actual != expected:
+            return None, "外置基线内容 sha256 与主任务记录不一致"
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except Exception as exc:
+            return None, f"外置基线文件损坏: {exc}"
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+            return None, "外置基线内容格式错误"
+        return data, None
+
+    def _baseline_of(self, task: dict[str, Any]) -> dict[str, Any]:
+        baseline = task.get("baseline")
+        if not isinstance(baseline, dict):
+            return {}
+        if baseline.get("external_path"):
+            data, error = self._load_external_baseline(task, baseline)
+            if error:
+                raise RuntimeError(error)
+            return data or {}
+        return baseline
+
+    def _external_baseline_error(self, task: dict[str, Any], baseline: Any) -> str | None:
+        if isinstance(baseline, dict) and baseline.get("external_path"):
+            _data, error = self._load_external_baseline(task, baseline)
+            return error
+        return None
+
     def _ensure_workspace(self, task: dict[str, Any], allow_create: bool = True) -> str | None:
         project = Path(task["project"])
         workroot = self.cfg.state_dir / "work" / task["id"]
+        if task.get("readonly_research"):
+            if not allow_create and not workroot.is_dir():
+                return "缺少只读调研隔离临时目录"
+            workroot.mkdir(parents=True, exist_ok=True)
+            for sub in ("tmp", "cache", "pycache"):
+                (workroot / sub).mkdir(parents=True, exist_ok=True)
+            if task.get("baseline") is None:
+                baseline = h.git_snapshot(project)
+                self._store_baseline(task, workroot, baseline)
+            return None
         if task["id"] in self._staging:
             return None
         if task.get("baseline") is not None or task.get("executor_workdir") or workroot.exists():
@@ -507,7 +624,7 @@ class P3Scheduler(Scheduler):
         if not allow_create:
             return "缺少隔离工作副本与基线信息，无法恢复"
         baseline = h.git_snapshot(project)
-        task["baseline"] = baseline
+        self._store_baseline(task, workroot, baseline)
         self._baselines[task["id"]] = evidence.capture_baseline(project, baseline, task["allowed_scope"])
         workdir = workroot / "workspace"
         workroot.mkdir(parents=True, exist_ok=True)
@@ -573,17 +690,29 @@ class P3Scheduler(Scheduler):
             return error
         return None
 
+    def _readonly_root(self, task: dict[str, Any]) -> Path:
+        root = (self.cfg.state_dir / "work" / task["id"]).resolve()
+        for sub in ("tmp", "cache", "pycache"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        return root
+
     def _wrap_pi_command(self, task: dict[str, Any], args: list[str]) -> list[str]:
-        if sys.platform != "darwin":
-            return args
-        sb = shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if Path("/usr/bin/sandbox-exec").exists() else None)
+        sb = self._sandbox_executable()
         if not sb:
             return args
         st = self._staging.get(task["id"])
-        if not st:
+        if st:
+            workdir = Path(st["workdir"]).resolve()
+            for sub in ("tmp", "cache", "pycache"):
+                (workdir.parent / sub).mkdir(parents=True, exist_ok=True)
+            allowed = {str(workdir), str(workdir.parent / "tmp"),
+                       str(workdir.parent / "cache"), str(workdir.parent / "pycache")}
+        elif task.get("readonly_research"):
+            root = self._readonly_root(task)
+            # 纯只读调研：沙箱只允许任务隔离临时目录，绝不放行原仓写权限
+            allowed = {str(root / "tmp"), str(root / "cache"), str(root / "pycache")}
+        else:
             return args
-        workdir = Path(st["workdir"]).resolve()
-        allowed = {str(workdir), str(workdir.parent / "tmp")}
         if self.cfg.session_dir:
             allowed.add(str(Path(self.cfg.session_dir).resolve()))
         pi_agent = Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent"))
@@ -603,16 +732,21 @@ class P3Scheduler(Scheduler):
 
     def _pi_env(self, task: dict[str, Any]) -> dict[str, str] | None:
         st = self._staging.get(task["id"])
-        if not st:
-            return None
-        return h.isolated_env(Path(st["workdir"]).parent)
+        if st:
+            return h.isolated_env(Path(st["workdir"]).parent)
+        if task.get("readonly_research"):
+            return h.isolated_env(self._readonly_root(task))
+        return None
 
     def _extra_pi_args(self, task: dict[str, Any]) -> list[str]:
+        args: list[str] = []
+        if task.get("readonly_research"):
+            args.extend(["--tools", "read,grep,find,ls", "--no-mcp"])
         if self._needs_bugfix_skill(task):
             skill = task.get("bugfix_skill") or {}
             if skill.get("exists") and skill.get("readable") and skill.get("sha256"):
-                return ["--skill", str(skill["path"])]
-        return []
+                args.extend(["--skill", str(skill["path"])])
+        return args
 
     def _on_pi_session_ready(self, task: dict[str, Any], extra_args: list[str]) -> None:
         if not self._needs_bugfix_skill(task):
@@ -630,7 +764,7 @@ class P3Scheduler(Scheduler):
             if staging is not None:
                 workdir = Path(staging["workdir"])
                 return h.changes_fingerprint(h.git_delta(staging["baseline"], h.git_snapshot(workdir), workdir))
-            baseline = task.get("baseline")
+            baseline = self._baseline_of(task)
             if not baseline:
                 return ""
             project = Path(task["project"])
@@ -671,6 +805,9 @@ class P3Scheduler(Scheduler):
         task["development_provider"] = task.get("actual_provider") or task.get("current_provider")
         task["development_model"] = task.get("actual_model") or task.get("current_model")
         # 只有执行器真正完成一轮后才能更新指纹。审批、快验、审查都沿用这一份。
+        if task.get("readonly_research"):
+            self._after_b1(task)
+            return True
         staging = self._staging.get(task["id"])
         if staging is None or not Path(staging["workdir"]).is_dir():
             self._pause(task, "isolation_recovery_failed", "执行结束时隔离工作副本缺失")
@@ -742,18 +879,53 @@ class P3Scheduler(Scheduler):
         return conflicts
 
     # ------------------------------------------------------------------ P3 stages
+    @staticmethod
+    def _scope_out_of_scope(task: dict[str, Any], files: list[str]) -> list[str]:
+        approved = task.get("scope_approved_files") or []
+        return sorted(p for p in files
+                      if not evidence.scope_allows(task.get("allowed_scope"), p, approved))
+
+    @staticmethod
+    def _enter_reviewing(task: dict[str, Any], changes: dict[str, Any],
+                         record_rework=None, extra_updates: dict[str, Any] | None = None) -> None:
+        task["changes"] = changes
+        if extra_updates:
+            task.update(extra_updates)
+        if record_rework is not None:
+            record_rework(changes)
+        task["p3_stage"] = "reviewing"
+        task["status"] = "reviewing"
+        task["current_step"] = "reviewing"
+
+    @staticmethod
+    def _attach_verification(task: dict[str, Any], verification: dict[str, Any]) -> None:
+        task["verification"] = verification
+        if task.get("rework_history"):
+            entry = task["rework_history"][-1]
+            if entry.get("status") == "b1_completed":
+                entry["verification_after"] = {
+                    "status": verification.get("status"),
+                    "exit_code": verification.get("exit_code"),
+                }
+
+    def _readonly_changes(self, task: dict[str, Any]) -> dict[str, Any]:
+        baseline = self._baseline_of(task)
+        head = baseline.get("head") if isinstance(baseline, dict) else None
+        return {
+            "head_before": head, "head_after": head,
+            "added": [], "modified": [], "deleted": [], "files": [],
+            "contentHashes": {}, "committed_diff": "",
+        }
+
     def _after_b1(self, task: dict[str, Any]) -> None:
         project = Path(task["project"])
-        baseline = task.get("baseline") or h.git_snapshot(project)
-        staging = self._staging.get(task["id"])
-        if staging is None:
-            self._pause(task, "isolation_recovery_failed", "隔离工作副本不可用，无法继续")
-            return
-        integrity_error = self._verify_isolation_integrity(task, staging)
-        if integrity_error is not None:
+        try:
+            baseline = self._baseline_of(task)
+        except Exception as exc:
             self._save(task)
-            self._pause(task, "isolation_recovery_failed", integrity_error)
+            self._pause(task, "isolation_recovery_failed", str(exc))
             return
+        baseline = baseline or h.git_snapshot(project)
 
         def record_rework(delta: dict[str, Any]) -> None:
             if task.get("p3_stage") == "reworking" and task.get("rework_history"):
@@ -767,33 +939,37 @@ class P3Scheduler(Scheduler):
                         "b1_result": task.get("b1_result"),
                     })
 
+        if task.get("readonly_research"):
+            # 纯只读调研：共享原仓可能被并发写任务/外部编辑改动，绝不属于本次调研
+            changes = self._readonly_changes(task)
+            self._verify_project(task, project, changes)
+            return
+        staging = self._staging.get(task["id"])
+        if staging is None:
+            self._pause(task, "isolation_recovery_failed", "隔离工作副本不可用，无法继续")
+            return
+        integrity_error = self._verify_isolation_integrity(task, staging)
+        if integrity_error is not None:
+            self._save(task)
+            self._pause(task, "isolation_recovery_failed", integrity_error)
+            return
         if staging:
             workdir = Path(staging["workdir"])
             staged_current = h.git_snapshot(workdir)
             staged_changes = h.git_delta(staging["baseline"], staged_current, workdir)
             changed_paths = set(staged_changes["files"])
-            approved = task.get("scope_approved_files") or []
             # 越界/敏感文件在同步回真实项目之前拦截：未批准前真实项目零改动
-            out_of_scope = sorted(p for p in changed_paths
-                                  if not evidence.scope_allows(task.get("allowed_scope"), p, approved))
+            out_of_scope = self._scope_out_of_scope(task, list(changed_paths))
             if out_of_scope:
-                task["changes"] = staged_changes
-                task["out_of_scope"] = out_of_scope
-                record_rework(staged_changes)
-                task["p3_stage"] = "reviewing"
-                task["status"] = "reviewing"
-                task["current_step"] = "reviewing"
+                self._enter_reviewing(task, staged_changes, record_rework,
+                                      {"out_of_scope": out_of_scope})
                 self._save(task)
                 self._pause(task, "scope_expansion_required",
                             f"改动超出允许范围: {', '.join(out_of_scope)}", extra={"out_of_scope": out_of_scope})
                 return
             sensitive = sorted(p for p in changed_paths if evidence.sensitive_path(p))
             if sensitive:
-                task["changes"] = staged_changes
-                record_rework(staged_changes)
-                task["p3_stage"] = "reviewing"
-                task["status"] = "reviewing"
-                task["current_step"] = "reviewing"
+                self._enter_reviewing(task, staged_changes, record_rework)
                 self._save(task)
                 self._pause(task, "evidence_unavailable", "改动包含敏感文件，已暂停快验和审查")
                 return
@@ -805,11 +981,7 @@ class P3Scheduler(Scheduler):
                         return
                     lock_error = self._acquire_write_lock(task)
                     if lock_error is not None:
-                        task["changes"] = staged_changes
-                        record_rework(staged_changes)
-                        task["p3_stage"] = "reviewing"
-                        task["status"] = "reviewing"
-                        task["current_step"] = "reviewing"
+                        self._enter_reviewing(task, staged_changes, record_rework)
                         self._save(task)
                         self._pause(task, "repo_locked", lock_error)
                         return
@@ -837,21 +1009,13 @@ class P3Scheduler(Scheduler):
                     finally:
                         self._release_write_lock(task)
                 if integrity_failure is not None:
-                    task["changes"] = staged_changes
-                    record_rework(staged_changes)
-                    task["p3_stage"] = "reviewing"
-                    task["status"] = "reviewing"
-                    task["current_step"] = "reviewing"
+                    self._enter_reviewing(task, staged_changes, record_rework)
                     self._save(task)
                     self._pause(task, "isolation_recovery_failed", integrity_failure)
                     return
                 if conflicts:
-                    task["changes"] = staged_changes
-                    task["writeback_conflicts"] = conflicts
-                    record_rework(staged_changes)
-                    task["p3_stage"] = "reviewing"
-                    task["status"] = "reviewing"
-                    task["current_step"] = "reviewing"
+                    self._enter_reviewing(task, staged_changes, record_rework,
+                                          {"writeback_conflicts": conflicts})
                     self._save(task)
                     self._pause(task, "writeback_conflict",
                                 f"写回前发现目标文件已被修改: {', '.join(conflicts)}",
@@ -867,20 +1031,49 @@ class P3Scheduler(Scheduler):
 
     def _retry_checks(self, task: dict[str, Any]) -> None:
         """重试只检查项目现状，不再把隔离副本同步到项目。"""
-        staging = self._staging[task["id"]]
+        project = Path(task["project"])
+        if task.get("readonly_research"):
+            try:
+                changes = self._readonly_changes(task)
+            except Exception as exc:
+                self._save(task)
+                self._pause(task, "isolation_recovery_failed", str(exc))
+                return
+            self._verify_project(task, project, changes)
+            return
+        staging = self._staging.get(task["id"])
+        if staging is None:
+            self._save(task)
+            self._pause(task, "isolation_recovery_failed", "隔离工作副本不可用，无法重试")
+            return
         conflicts = self._writeback_conflicts(task, staging, staging["touched"])
         if conflicts:
             self._pause(task, "writeback_conflict", "已写回文件发生变化，无法沿用此前的验证范围",
                         extra={"conflicts": conflicts})
             return
-        project = Path(task["project"])
-        changes = h.git_delta(task["baseline"], h.git_snapshot(project), project)
+        try:
+            baseline = self._baseline_of(task)
+        except Exception as exc:
+            self._save(task)
+            self._pause(task, "isolation_recovery_failed", str(exc))
+            return
+        changes = h.git_delta(baseline, h.git_snapshot(project), project)
         self._verify_project(task, project, changes)
 
     def _run_verify(self, task: dict[str, Any], project: Path) -> dict[str, Any]:
         """释放 task_lock 执行快验，避免阻塞其他任务与同任务的 cancel。"""
+        staging = self._staging.get(task["id"])
+        if staging:
+            shared_root = Path(staging["workdir"]).parent
+        elif task.get("readonly_research"):
+            shared_root = self._readonly_root(task)
+        else:
+            shared_root = None
+        cache_dir = shared_root / "cache" if shared_root is not None else None
+        pycache_dir = shared_root / "pycache" if shared_root is not None else None
         return self._call_blocking(
-            task, lambda: h.run_verify(project, task.get("verify_command")))
+            task, lambda: h.run_verify(project, task.get("verify_command"),
+                                       cache_dir=cache_dir, pycache_dir=pycache_dir))
 
     def _verify_failure_signature(self, verification: dict[str, Any]) -> str:
         basis = json.dumps({
@@ -893,6 +1086,8 @@ class P3Scheduler(Scheduler):
     def _start_verify_rework(self, task: dict[str, Any], verification: dict[str, Any],
                              changes: dict[str, Any]) -> bool:
         """快验失败但仍有返工预算时，自动送回 B1 原会话修复并重新快验。"""
+        if task.get("readonly_research"):
+            return False
         if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
             return False
         provider = str(task.get("current_provider") or task.get("actual_provider") or "")
@@ -917,24 +1112,10 @@ class P3Scheduler(Scheduler):
             "请在原会话中根据上述验证输出直接修复问题并重新自测；"
             "不得越出允许范围、不得执行 git add/commit/push；完成后报告修复内容与验证结果。"
         )
-        self._start_pi(task, provider, model, rework_prompt, resume=True)
-        if task.get("status") != "running" or not self._rpcs.get(task["id"]):
-            return False
-        staging = self._staging.get(task["id"])
-        if staging is not None:
-            staging["pending_manifest"] = None
-            self._persist_staging(task)
-        task["rework_rounds"] = task.get("rework_rounds", 0) + 1
-        task.setdefault("rework_history", []).append({
-            "round": task["rework_rounds"], "at": _now(), "kind": "verification",
-            "issues": f"快验失败 exit={verification.get('exit_code')}\n{output_tail}",
-            "changes_before": h.changes_fingerprint(changes), "changes_before_summary": h.changes_summary(changes),
-            "verification_before": {"status": verification.get("status"), "exit_code": verification.get("exit_code"),
-                                    "command": verification.get("command")},
-            "session_id": task.get("session_id"), "provider": provider, "model": model, "status": "started",
-        })
-        self._save(task)
-        return True
+        return self._start_rework_session(
+            task, provider, model, rework_prompt, changes, verification,
+            issues=f"快验失败 exit={verification.get('exit_code')}\n{output_tail}",
+            kind="verification", extra_verification={"command": verification.get("command")})
 
     def _handle_verify_failure(self, task: dict[str, Any], verification: dict[str, Any],
                                changes: dict[str, Any]) -> None:
@@ -954,6 +1135,15 @@ class P3Scheduler(Scheduler):
             self._pause(task, "verification_failed",
                         f"快验失败（exit={verification.get('exit_code')}）: {verification.get('output', '')[-500:]}")
             return
+        env_error = h.detect_verify_environment_error(verification)
+        if env_error:
+            self._save(task)
+            self._pause(
+                task, "verification_environment_error",
+                f"快验环境受限（非代码缺陷，已暂停交 A 处理）：{env_error}；"
+                "可 reply 传入修正后的 verify_command 原地重跑。",
+                extra={"environment_error": env_error})
+            return
         signature = self._verify_failure_signature(verification)
         changes_fp = h.changes_fingerprint(changes)
         previous = task.get("previous_verify_failure") or {}
@@ -964,7 +1154,8 @@ class P3Scheduler(Scheduler):
             "exit_code": verification.get("exit_code"), "at": _now(),
         }
         max_rounds = int(task.get("max_rework_rounds", 2))
-        can_rework = bool(task.get("session_id")) and not no_progress and int(task.get("rework_rounds", 0)) < max_rounds
+        can_rework = (not task.get("readonly_research") and bool(task.get("session_id"))
+                      and not no_progress and int(task.get("rework_rounds", 0)) < max_rounds)
         if can_rework:
             self._save(task)
             if self._cancelled_on_disk(task):
@@ -994,14 +1185,7 @@ class P3Scheduler(Scheduler):
 
         if not changes["files"]:
             verification = self._run_verify(task, project)
-            task["verification"] = verification
-            if task.get("rework_history"):
-                entry = task["rework_history"][-1]
-                if entry.get("status") == "b1_completed":
-                    entry["verification_after"] = {
-                        "status": verification.get("status"),
-                        "exit_code": verification.get("exit_code"),
-                    }
+            self._attach_verification(task, verification)
             status = verification.get("status")
             if self._cancel_requested(task):
                 return
@@ -1023,8 +1207,7 @@ class P3Scheduler(Scheduler):
             return
         task["had_code_changes"] = True
         # 1) 先检查允许范围，越界时不得执行快验或审查
-        approved = task.get("scope_approved_files") or []
-        out_of_scope = [p for p in changes["files"] if not evidence.scope_allows(task.get("allowed_scope"), p, approved)]
+        out_of_scope = self._scope_out_of_scope(task, changes["files"])
         if out_of_scope:
             task["out_of_scope"] = out_of_scope
             self._pause(task, "scope_expansion_required",
@@ -1037,14 +1220,7 @@ class P3Scheduler(Scheduler):
             return
         # 2) 再进行隔离快验
         verification = self._run_verify(task, project)
-        task["verification"] = verification
-        if task.get("rework_history"):
-            entry = task["rework_history"][-1]
-            if entry.get("status") == "b1_completed":
-                entry["verification_after"] = {
-                    "status": verification.get("status"),
-                    "exit_code": verification.get("exit_code"),
-                }
+        self._attach_verification(task, verification)
         if self._cancel_requested(task):
             return
         status = verification.get("status")
@@ -1066,6 +1242,43 @@ class P3Scheduler(Scheduler):
             return
         self._run_review_round(task, project, changes)
 
+    @staticmethod
+    def _is_low_risk_change(task: dict[str, Any], changes: dict[str, Any], diff_text: str) -> bool:
+        if not h.verification_passed(task.get("verification")):
+            return False
+        if changes.get("deleted") or "[仅展示部分差异" in diff_text or len(diff_text) > evidence.MAX_DIFF_CHARS:
+            return False
+        files = [str(p) for p in (changes.get("files") or [])]
+        if not files:
+            return False
+        project = task.get("project")
+        baseline_entries = (task.get("baseline") or {}).get("entries") if isinstance(task.get("baseline"), dict) else {}
+        for rel in files:
+            if isinstance(baseline_entries, dict):
+                entry = baseline_entries.get(rel)
+                if isinstance(entry, dict) and entry.get("symlink"):
+                    return False
+            if isinstance(project, str):
+                try:
+                    if (Path(project) / rel).is_symlink():
+                        return False
+                except OSError:
+                    return False
+
+        def is_test_or_doc(path: str) -> bool:
+            lower = path.lower()
+            name = Path(lower).name
+            return (lower.startswith(("tests/", "docs/")) or "/tests/" in lower or "/docs/" in lower
+                    or name.startswith("test_") or lower.endswith((".md", ".rst", ".txt")))
+
+        if all(is_test_or_doc(path) for path in files):
+            return True
+        changed_lines = sum(
+            1 for line in diff_text.splitlines()
+            if (line.startswith("+") and not line.startswith("+++"))
+            or (line.startswith("-") and not line.startswith("---")))
+        return len(files) <= 2 and changed_lines <= 30
+
     def _review_prompt(self, task: dict[str, Any], project: Path, changes: dict[str, Any],
                        previous_issues: str | None) -> str:
         verification = task.get("verification") or {}
@@ -1074,6 +1287,8 @@ class P3Scheduler(Scheduler):
             "exit_code": verification.get("exit_code"), "isolated": verification.get("isolated"),
             "sandboxed": verification.get("sandboxed"), "output": verification.get("output", "")[-800:],
         }, ensure_ascii=False)
+        diff_text = evidence.diff_evidence_text(
+            project, changes, self._baseline_of(task), self._baselines.get(task["id"]))
         parts = [
             "[Agent Dispatch 复核审查]",
             f"任务号: {task['id']}",
@@ -1084,9 +1299,13 @@ class P3Scheduler(Scheduler):
             f"真实改动: {h.changes_summary(changes)}",
             f"改动文件: {json.dumps(changes.get('files') or [], ensure_ascii=False)}",
             f"验证证据: {verify_text}",
-            "差异/证据片段:\n" + evidence.diff_evidence_text(
-                project, changes, task["baseline"], self._baselines.get(task["id"])),
+            "差异/证据片段:\n" + diff_text,
         ]
+        if self._is_low_risk_change(task, changes, diff_text):
+            parts.append(
+                "【低风险聚焦快审】本次改动极小或仅涉及测试/文档，且隔离快验已通过："
+                "请紧扣验收标准与上方 diff 本身做聚焦快审，无需全仓深度扫描；"
+                "仍需独立核实是否有遗漏、越界或与验收标准冲突之处。")
         if previous_issues:
             parts.append("上一轮审查问题（复审聚焦相关改动及关联风险）:\n" + previous_issues[:2000])
         parts.append(
@@ -1119,16 +1338,30 @@ class P3Scheduler(Scheduler):
         return session_id
 
     @staticmethod
-    def _review_turn(rpc: PiRpc, cursor: int, prompt: str) -> tuple[dict[str, Any], int]:
+    def _review_turn(rpc: PiRpc, cursor: int, prompt: str,
+                     idle_timeout: float = DEFAULT_REVIEW_IDLE_TIMEOUT_SEC,
+                     total_timeout: float = DEFAULT_REVIEW_TOTAL_TIMEOUT_SEC) -> tuple[dict[str, Any], int]:
         turn: dict[str, Any] = {
             "final_text": "", "error": None, "actual_provider": None, "actual_model": None,
-            "settled": False, "aborted": False, "usage_samples": [],
+            "settled": False, "aborted": False, "usage_samples": [], "timeout_reason": None,
         }
         pending_usage: dict[str, Any] | None = None
         rpc.send({"id": f"prompt-review-{time.time_ns()}", "type": "prompt", "message": prompt})
-        deadline = time.time() + REVIEW_TIMEOUT_SEC
-        while time.time() < deadline:
+        started = time.monotonic()
+        last_activity = started
+        while True:
+            now = time.monotonic()
+            if now - last_activity >= max(0.01, float(idle_timeout)):
+                turn["timeout_reason"] = "idle"
+                turn["error"] = f"独立审查连续 {int(float(idle_timeout))}s 无任何事件，判为卡死已中止"
+                break
+            if now - started >= max(0.01, float(total_timeout)):
+                turn["timeout_reason"] = "total"
+                turn["error"] = f"独立审查总时长达到上限 {int(float(total_timeout))}s，已中止"
+                break
             recs, cursor = rpc.snapshot(cursor)
+            if recs:
+                last_activity = time.monotonic()
             for rec in recs:
                 rtype = rec.get("type")
                 if rtype == "message_update":
@@ -1166,7 +1399,7 @@ class P3Scheduler(Scheduler):
                     if rec.get("type") == "agent_settled":
                         turn["settled"] = True
                 break
-            time.sleep(0.15)
+            time.sleep(0.1)
         if pending_usage is not None:
             turn["usage_samples"].append(pending_usage)
         return turn, cursor
@@ -1181,8 +1414,11 @@ class P3Scheduler(Scheduler):
                     "actual_provider": None, "actual_model": None, "settled": False, "aborted": False,
                     "prompt_sent": False, "session_invalid": False, "skill_invalid": True,
                     "duration_sec": 0.0, "usage_samples": []}
+        review_level = (task.get("thinking") if task is not None and task.get("thinking")
+                        else self.cfg.review_thinking)
+        thinking = validate_thinking(review_level, "review_thinking")
         args = [self.cfg.pi_bin, "--mode", "rpc", "--provider", provider, "--model", model,
-                "--tools", "read,grep,find,ls", "--no-mcp", "--skill", skill]
+                "--thinking", thinking, "--tools", "read,grep,find,ls", "--no-mcp", "--skill", skill]
         if self.cfg.session_dir:
             args.extend(["--session-dir", self.cfg.session_dir])
         rpc = PiRpc(args, str(project))
@@ -1196,13 +1432,18 @@ class P3Scheduler(Scheduler):
                         "prompt_sent": False, "session_invalid": True,
                         "duration_sec": round(max(0.0, time.time() - started_at), 3),
                         "usage_samples": []}
-            turn, cursor = self._review_turn(rpc, 0, prompt)
+            turn_started = time.monotonic()
+            turn, cursor = self._review_turn(
+                rpc, 0, prompt,
+                idle_timeout=self.cfg.review_idle_timeout_sec,
+                total_timeout=self.cfg.review_total_timeout_sec)
             review: dict[str, Any] = {
                 "session_id": session_id, "final_text": turn["final_text"], "error": turn["error"],
                 "actual_provider": turn["actual_provider"], "actual_model": turn["actual_model"],
                 "settled": turn["settled"], "aborted": turn["aborted"], "prompt_sent": True,
                 "session_invalid": False, "skill_invalid": False,
                 "usage_samples": list(turn["usage_samples"]), "format_follow_up": False,
+                "timeout_reason": turn.get("timeout_reason"),
             }
             # 仅当首轮格式解析失败时，在关闭同一个只读 B2 会话前自动追问一次格式纠正；仍不猜结论。
             first_verdict, _ = h.parse_review_verdict(str(turn["final_text"]))
@@ -1213,8 +1454,15 @@ class P3Scheduler(Scheduler):
                        and (task is None or not self._cancel_requested(task)))
             if healthy:
                 review["format_follow_up"] = True
-                retry, cursor = self._review_turn(rpc, cursor, h.REVIEW_FORMAT_FIX_PROMPT)
+                remaining_total = max(
+                    0.01, float(self.cfg.review_total_timeout_sec) - (time.monotonic() - turn_started))
+                retry, cursor = self._review_turn(
+                    rpc, cursor, h.REVIEW_FORMAT_FIX_PROMPT,
+                    idle_timeout=min(float(self.cfg.review_idle_timeout_sec), remaining_total),
+                    total_timeout=remaining_total)
                 review["usage_samples"].extend(retry["usage_samples"])
+                if retry.get("timeout_reason") and not review.get("timeout_reason"):
+                    review["timeout_reason"] = retry["timeout_reason"]
                 # 追问轮次的失败态（error/aborted/未结算）必须同步，不能因 text 为空而静默吞错
                 if retry["actual_provider"]:
                     review["actual_provider"] = retry["actual_provider"]
@@ -1270,6 +1518,9 @@ class P3Scheduler(Scheduler):
         except evidence.EvidenceUnavailable as error:
             self._pause(task, "evidence_unavailable", str(error))
             return
+        except RuntimeError as error:
+            self._pause(task, "isolation_recovery_failed", str(error))
+            return
         # 独立只读审查也能自动换同款渠道（保持与开发隔离，不复用 B1 会话）；每家仅一次不循环。
         reviewed = self._run_review_with_failover(task, project, prompt, forbidden,
                                                   review_provider, review_model)
@@ -1317,14 +1568,8 @@ class P3Scheduler(Scheduler):
     def _review_order(self, task: dict[str, Any], start_provider: str) -> list[str]:
         # 审查阶段独立计量：不复用 B1/返工阶段的 tried，允许审查重新尝试同款渠道；
         # 同一审查轮内由 _run_review_with_failover 的 tries 保证每家仅一次。
-        plan_providers = [str(entry[0]) for entry in (task.get("provider_plan") or [])
-                          if isinstance(entry, (list, tuple)) and entry]
-        entries, _ = self._candidate_entries(task)
-        order = list(plan_providers)
-        for entry in entries:
-            if str(entry[0]) not in order:
-                order.append(str(entry[0]))
-        return [provider for provider in order if provider != start_provider]
+        return [provider for provider in self._switch_candidate_order(task)
+                if provider != start_provider]
 
     def _run_review_with_failover(self, task: dict[str, Any], project: Path, prompt: str,
                                   forbidden: set[str], start_provider: str, start_model: str) -> dict[str, Any]:
@@ -1346,6 +1591,7 @@ class P3Scheduler(Scheduler):
                 task, lambda p=provider, m=model: self._run_review_pi(project, p, m, prompt, forbidden, task=task))
             # 每次审查尝试（含失败/被切换的）都计入 B2 统计，最终成功不重复记录。
             self._record_b2_usage(task, review)
+            self._save(task)
             last_review = review
             if self._cancel_requested(task):
                 return {"review": review, "provider": provider, "model": model,
@@ -1358,40 +1604,22 @@ class P3Scheduler(Scheduler):
                         "exhausted": False, "skipped": skipped}
             tried.append(provider)
             skipped.append({"provider": provider, "reason": kind})
-            candidates = [p for p in self._review_order(task, provider) if p not in tried]
-            nxt = None
-            for candidate in candidates:
-                candidate_model = self._review_model_for(task, candidate)
-                if not candidate_model:
-                    skipped.append({"provider": candidate, "reason": "not_authorized_or_model_missing"})
-                    continue
-                if not self._review_provider_allowed(task, candidate, candidate_model):
-                    skipped.append({"provider": candidate, "reason": "paid_approval_required",
-                                    "model": candidate_model})
-                    continue
-                if candidate in HUB_PROVIDERS:
-                    hub = self._hub_query(candidate, candidate_model)
-                    if hub.get("status") == "unavailable":
-                        skipped.append({"provider": candidate, "reason": "pool_unavailable",
-                                        **({"earliestRetryAtMs": hub.get("earliestRetryAtMs")}
-                                           if hub.get("earliestRetryAtMs") else {})})
-                        continue
-                nxt = (candidate, candidate_model)
-                break
+            nxt = self._next_channel_candidate(
+                task, tried, skipped,
+                order=self._review_order(task, provider),
+                resolve_model=lambda candidate: (self._review_model_for(task, candidate)
+                                                 or "", "not_authorized_or_model_missing"),
+                provider_allowed=lambda candidate, candidate_model: self._review_provider_allowed(
+                    task, candidate, candidate_model))
             if nxt is None:
-                task["switch_trail"].append({
-                    "from_provider": provider, "to_provider": None, "model": model,
-                    "reason": kind, "at": _now(), "phase": "review", "status": "exhausted",
-                })
+                self._append_switch_trail(task, provider, None, model, kind,
+                                          phase="review", status="exhausted")
                 self._save(task)
                 return {"review": review, "provider": provider, "model": model, "exhausted": True,
                         "skipped": skipped,
                         "detail": f"审查渠道均不可用或需授权（{kind}），已停止等待 A 决策"}
             new_provider, new_model = nxt
-            task["switch_trail"].append({
-                "from_provider": provider, "to_provider": new_provider, "model": new_model,
-                "reason": kind, "at": _now(), "phase": "review", "status": "started",
-            })
+            self._append_switch_trail(task, provider, new_provider, new_model, kind, phase="review")
             task["current_provider"] = new_provider
             task["current_model"] = new_model
             self._save(task)
@@ -1471,8 +1699,7 @@ class P3Scheduler(Scheduler):
                 self._save(task)
                 self._pause(task, "verification_failed", "快验未通过/未运行，审查 PASS 不得放行")
                 return
-            approved = task.get("scope_approved_files") or []
-            out_of_scope = [p for p in changes["files"] if not evidence.scope_allows(task.get("allowed_scope"), p, approved)]
+            out_of_scope = self._scope_out_of_scope(task, changes["files"])
             if out_of_scope:
                 task["out_of_scope"] = out_of_scope
                 self._save(task)
@@ -1500,6 +1727,34 @@ class P3Scheduler(Scheduler):
         self._start_rework(task, review_provider, review_model, issues, changes,
                            task.get("verification") or {})
 
+    def _start_rework_session(self, task: dict[str, Any], provider: str, model: str, prompt: str,
+                              changes: dict[str, Any], verification: dict[str, Any], *,
+                              issues: str, kind: str | None = None,
+                              extra_verification: dict[str, Any] | None = None) -> bool:
+        self._start_pi(task, provider, model, prompt, resume=True)
+        # 只有真正拿到写入锁并启动执行器后，才清理旧指纹并递增返工轮次
+        if task.get("status") != "running" or not self._rpcs.get(task["id"]):
+            return False
+        staging = self._staging.get(task["id"])
+        if staging is not None:
+            staging["pending_manifest"] = None
+            self._persist_staging(task)
+        task["rework_rounds"] = task.get("rework_rounds", 0) + 1
+        verification_before = {"status": verification.get("status"), "exit_code": verification.get("exit_code")}
+        if extra_verification:
+            verification_before.update(extra_verification)
+        entry = {
+            "round": task["rework_rounds"], "at": _now(), "issues": issues,
+            "changes_before": h.changes_fingerprint(changes), "changes_before_summary": h.changes_summary(changes),
+            "verification_before": verification_before,
+            "session_id": task.get("session_id"), "provider": provider, "model": model, "status": "started",
+        }
+        if kind:
+            entry["kind"] = kind
+        task.setdefault("rework_history", []).append(entry)
+        self._save(task)
+        return True
+
     def _start_rework(self, task: dict[str, Any], provider: str, model: str, issues: str,
                       changes: dict[str, Any], verification: dict[str, Any]) -> None:
         if task.get("status") == "cancelled" or self._cancelled_on_disk(task):
@@ -1524,22 +1779,8 @@ class P3Scheduler(Scheduler):
             "请在原会话中核实这些问题，直接修复并重新自测；本轮按审查问题可修改验收所需的相关文件，"
             "但不得越出允许范围、不得执行 git add/commit/push；完成后报告修复内容、验证结果与未验证风险。"
         )
-        self._start_pi(task, provider, model, rework_prompt, resume=True)
-        # 只有真正拿到写入锁并启动执行器后，才清理旧指纹并递增返工轮次
-        if task.get("status") != "running" or not self._rpcs.get(task["id"]):
-            return
-        staging = self._staging.get(task["id"])
-        if staging is not None:
-            staging["pending_manifest"] = None
-            self._persist_staging(task)
-        task["rework_rounds"] = task.get("rework_rounds", 0) + 1
-        task.setdefault("rework_history", []).append({
-            "round": task["rework_rounds"], "at": _now(), "issues": issues,
-            "changes_before": h.changes_fingerprint(changes), "changes_before_summary": h.changes_summary(changes),
-            "verification_before": {"status": verification.get("status"), "exit_code": verification.get("exit_code")},
-            "session_id": task.get("session_id"), "provider": provider, "model": model, "status": "started",
-        })
-        self._save(task)
+        self._start_rework_session(task, provider, model, rework_prompt, changes, verification,
+                                   issues=issues)
 
     def _pause(self, task: dict[str, Any], reason: str, detail: str,
                extra: dict[str, Any] | None = None,
@@ -1559,7 +1800,7 @@ class P3Scheduler(Scheduler):
         else:
             options = []
             if reason in ("verification_failed", "verification_isolation_unavailable", "verification_unavailable",
-                          "verification_missing"):
+                          "verification_missing", "verification_environment_error"):
                 options.append({"id": "retry_verification", "label": "重新执行快验",
                                 "description": "在隔离副本重新跑验证；可在 reply 时传入 verify_command 原地修正命令。"})
             if reason in ("review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
@@ -1605,7 +1846,8 @@ class P3Scheduler(Scheduler):
         if task.get("p3_enabled") and decision.get("reason") in PAUSE_REASONS:
             updated_command = False
             verify_pause = decision.get("reason") in (
-                "verification_failed", "verification_missing", "verification_unavailable")
+                "verification_failed", "verification_missing", "verification_unavailable",
+                "verification_environment_error")
             # 仅当 A 未选择其他选项（空或明确 retry_verification）且处于验证暂停时，才应用新的验证命令；
             # 绝不覆盖 stop_task 等显式选择，空命令也不得破坏原配置。
             wants_verify = answer in ("", "retry_verification") and "retry_verification" in ids
@@ -1685,15 +1927,15 @@ class P3Scheduler(Scheduler):
             return self._snapshot(task)
         return super()._handle_decision(task, answer)
 
-    def _start_paid_resumed_session(self, task: dict[str, Any], provider: str, model: str,
-                                    prompt: str, phase: str) -> None:
+    def _append_paid_switch(self, task: dict[str, Any], provider: str, model: str, phase: str) -> Any:
         prev_provider = task.get("current_provider")
         if prev_provider and prev_provider != provider:
-            task["switch_trail"].append({
-                "from_provider": prev_provider, "to_provider": provider,
-                "model": model, "reason": "paid_approved", "at": _now(),
-                "phase": phase, "status": "started",
-            })
+            self._append_switch_trail(task, prev_provider, provider, model, "paid_approved", phase=phase)
+        return prev_provider
+
+    def _start_paid_resumed_session(self, task: dict[str, Any], provider: str, model: str,
+                                    prompt: str, phase: str) -> None:
+        prev_provider = self._append_paid_switch(task, provider, model, phase)
         task["status"] = "switching"
         task["current_step"] = "switching_provider"
         self._save(task)
@@ -1704,6 +1946,17 @@ class P3Scheduler(Scheduler):
                                       "paid_approved", switch_started)
         self._save(task)
 
+    def _resume_session_stage(self, task: dict[str, Any], provider: str, model: str, stage: str) -> None:
+        if stage == "reworking":
+            task["status"] = "running"
+            task["current_step"] = "reworking"
+        task["p3_stage"] = stage
+        task["decision"] = None
+        self._save(task)
+        prompt = _compose_continuation(
+            task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
+        self._start_paid_resumed_session(task, provider, model, prompt, stage)
+
     def _resume_after_paid(self, task: dict[str, Any], provider: str, model: str) -> bool:
         """付费审批通过后按真实暂停阶段续接，保留完整性检查且不重复写入/返工轮次。"""
         if not task.get("p3_enabled"):
@@ -1712,20 +1965,13 @@ class P3Scheduler(Scheduler):
         if not origin:
             origin = task.get("paused_from_stage")
         task.pop("paused_from_stage", None)
-        # 开发阶段：已有 B1 会话则续原会话（不重放初始任务）
         if origin in (None, "b1"):
             if not task.get("session_id"):
                 return False
             if not self._resume_workspace(task):
                 return True
-            task["p3_stage"] = "b1"
-            task["decision"] = None
-            self._save(task)
-            prompt = _compose_continuation(
-                task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
-            self._start_paid_resumed_session(task, provider, model, prompt, "b1")
+            self._resume_session_stage(task, provider, model, "b1")
             return True
-        # 返工 / 验证失败后的返工：续同一 B1 会话，绝不重复记返工轮次或重发返工指令
         if origin == "reworking":
             if not task.get("session_id"):
                 task["decision"] = None
@@ -1734,28 +1980,14 @@ class P3Scheduler(Scheduler):
                 return True
             if not self._resume_workspace(task):
                 return True
-            task["p3_stage"] = "reworking"
-            task["status"] = "running"
-            task["current_step"] = "reworking"
-            task["decision"] = None
-            self._save(task)
-            prompt = _compose_continuation(
-                task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
-            self._start_paid_resumed_session(task, provider, model, prompt, "reworking")
+            self._resume_session_stage(task, provider, model, "reworking")
             return True
-        # 独立审查阶段：快验已通过且改动仍在 -> 直接恢复审查；否则从验证检查点恢复
         if origin == "reviewing":
             changes = task.get("changes")
             if h.verification_passed(task.get("verification")) and isinstance(changes, dict) and changes.get("files"):
                 if not self._resume_workspace(task):
                     return True
-                prev_provider = task.get("current_provider")
-                if prev_provider and prev_provider != provider:
-                    task["switch_trail"].append({
-                        "from_provider": prev_provider, "to_provider": provider,
-                        "model": model, "reason": "paid_approved", "at": _now(),
-                        "phase": "review", "status": "started",
-                    })
+                self._append_paid_switch(task, provider, model, "review")
                 task["current_provider"] = provider
                 task["current_model"] = model
                 task["p3_stage"] = "reviewing"
@@ -1771,16 +2003,10 @@ class P3Scheduler(Scheduler):
             self._save(task)
             self._retry_checks(task)
             return True
-        # 无阶段记录（旧任务）或验证暂停：按已有进度恢复，绝不重放初始任务
         if task.get("session_id") and task.get("changes") is None and task.get("verification") is None:
             if not self._resume_workspace(task):
                 return True
-            task["p3_stage"] = "b1"
-            task["decision"] = None
-            self._save(task)
-            prompt = _compose_continuation(
-                task, str(task.get("current_provider") or ""), provider, "provider_unavailable")
-            self._start_paid_resumed_session(task, provider, model, prompt, "b1")
+            self._resume_session_stage(task, provider, model, "b1")
             return True
         if task.get("verification") is not None and task.get("changes") is not None:
             if not self._resume_workspace(task):
@@ -1803,8 +2029,7 @@ class P3Scheduler(Scheduler):
             self._pause(task, "verification_failed", "快验未通过/未运行，禁止标记完成")
             return
         if changes.get("files"):
-            approved = task.get("scope_approved_files") or []
-            out_of_scope = [p for p in changes["files"] if not evidence.scope_allows(task.get("allowed_scope"), p, approved)]
+            out_of_scope = self._scope_out_of_scope(task, changes["files"])
             if out_of_scope:
                 task["out_of_scope"] = out_of_scope
                 self._pause(task, "scope_expansion_required",
@@ -1826,12 +2051,10 @@ class P3Scheduler(Scheduler):
             return [item for item in entries if item.get("from_provider") and item.get("to_provider")
                     and item.get("from_provider") != item.get("to_provider")]
 
-        dev_entries = [item for item in trail_summary
-                       if not str(item.get("phase") or "").startswith("review")]
-        review_entries = [item for item in trail_summary
-                          if str(item.get("phase") or "").startswith("review")]
-        dev_switches = _real_switches(dev_entries)
-        review_switches = _real_switches(review_entries)
+        dev_switch_count = len(_real_switches(
+            [item for item in trail_summary if not str(item.get("phase") or "").startswith("review")]))
+        review_switch_count = len(_real_switches(
+            [item for item in trail_summary if str(item.get("phase") or "").startswith("review")]))
         dev_provider = task.get("development_provider") or task.get("actual_provider") or task.get("current_provider")
         dev_model = task.get("development_model") or task.get("actual_model") or task.get("current_model")
         last_review = next((r for r in reversed(task.get("review_history") or [])
@@ -1858,7 +2081,7 @@ class P3Scheduler(Scheduler):
                               "dynamic": bool(resolution.get("dynamic")),
                               "family": resolution.get("family")},
             "development": {"provider": dev_provider, "model": dev_model,
-                            "switch_count": len(dev_switches)},
+                            "switch_count": dev_switch_count},
             "session_id": task.get("session_id"),
             "changes": {k: changes.get(k) or [] for k in ("added", "modified", "deleted")},
             "verification": {"command": verification.get("command"), "exit_code": verification.get("exit_code")},
@@ -1867,20 +2090,17 @@ class P3Scheduler(Scheduler):
                 "final_verdict": verdict,
                 "rework_rounds": task.get("rework_rounds", 0),
                 "provider": review_provider, "model": review_model,
-                "switch_count": len(review_switches),
+                "switch_count": review_switch_count,
             },
-            "switch_trail": task.get("switch_trail") or [],
+            "switch_trail": trail_summary,
             "provider_trail": {
                 "start_provider": (task.get("start_provider") or resolution.get("start_provider")
                                    or (trail_summary[0].get("from_provider") if trail_summary else None)
                                    or dev_provider),
                 "end_provider": dev_provider,
-                "switches": trail_summary,
                 "switch_count": fo.count_real_switches(trail_summary),
-                "development": {"provider": dev_provider, "model": dev_model,
-                                "switches": dev_switches, "switch_count": len(dev_switches)},
-                "review": {"provider": review_provider, "model": review_model,
-                           "switches": review_switches, "switch_count": len(review_switches)},
+                "development": {"switch_count": dev_switch_count},
+                "review": {"switch_count": review_switch_count},
             },
             "next_assignment_hint": (
                 f"本次实际使用 {dev_provider}/{dev_model}；下次可直接沿用相同模型简写或该渠道"

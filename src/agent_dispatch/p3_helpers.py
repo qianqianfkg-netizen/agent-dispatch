@@ -53,17 +53,22 @@ def ignored_rel(rel: str) -> bool:
     return not parts or any(part in IGNORED_DIRS for part in parts)
 
 
-def isolated_env(temp_root: Path, base: dict[str, str] | None = None) -> dict[str, str]:
-    """构造隔离环境：临时目录与常见工具缓存全部指向本次隔离根内可写子目录。"""
+def isolated_env(temp_root: Path, base: dict[str, str] | None = None, *,
+                 cache_dir: Path | None = None, pycache_dir: Path | None = None) -> dict[str, str]:
+    """构造隔离环境：临时目录可独立，缓存/字节码目录可直接复用任务共享目录。"""
     env = dict(os.environ if base is None else base)
     tmpdir = temp_root / "tmp"
     tmpdir.mkdir(parents=True, exist_ok=True)
     env.update({"TMPDIR": str(tmpdir), "TMP": str(tmpdir), "TEMP": str(tmpdir)})
-    pycache = temp_root / "pycache"
+    pycache = Path(pycache_dir) if pycache_dir is not None else temp_root / "pycache"
     pycache.mkdir(parents=True, exist_ok=True)
     env["PYTHONPYCACHEPREFIX"] = str(pycache)
     for key, rel in CACHE_ENV_SUBDIRS.items():
-        target = temp_root / rel
+        if cache_dir is not None:
+            sub = rel.split("/", 1)[1] if rel.startswith("cache/") else rel
+            target = Path(cache_dir) / sub
+        else:
+            target = temp_root / rel
         target.mkdir(parents=True, exist_ok=True)
         env[key] = str(target)
     return env
@@ -293,8 +298,18 @@ def changes_summary(changes: dict[str, Any]) -> str:
     return "；".join(parts) if parts else "无代码改动"
 
 
-def _copy_isolated(project: Path, dest: Path) -> None:
-    """复制隔离副本：跳过依赖/缓存/敏感文件，仅把已有的 .venv 与 node_modules 以只读链接复用。"""
+def _link_readonly_dirs(root: Path, dest: Path, linked: list[str]) -> None:
+    for rel in linked:
+        src = (root / rel).resolve()
+        dst = Path(dest) / rel
+        if dst.exists() or dst.is_symlink():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(src), str(dst))
+
+
+def _copy_isolated_copytree(project: Path, dest: Path) -> None:
+    """通用回退：逐项忽略依赖/缓存/敏感文件，仅把已有 .venv 与 node_modules 以只读链接复用。"""
     root = Path(project)
     linked: list[str] = []
 
@@ -321,25 +336,80 @@ def _copy_isolated(project: Path, dest: Path) -> None:
         return ignored
 
     shutil.copytree(project, dest, ignore=ignore, symlinks=False)
-    for rel in linked:
-        src = (root / rel).resolve()
-        dst = Path(dest) / rel
-        if dst.exists() or dst.is_symlink():
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(src), str(dst))
+    _link_readonly_dirs(root, dest, linked)
 
 
-def _sandbox_command(temp_root: Path, command: str) -> list[str] | None:
+def _copy_isolated_apfs(project: Path, dest: Path) -> list[str]:
+    """macOS APFS 写时复制克隆；严格沿用相同忽略/敏感/只读依赖链接规则。"""
+    root = Path(project).resolve()
+    dest = Path(dest).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    linked: list[str] = []
+    for current, dirs, files in os.walk(root, followlinks=False):
+        base = Path(current)
+        rel_base = base.relative_to(root)
+        target_dir = dest / rel_base
+        target_dir.mkdir(parents=True, exist_ok=True)
+        kept_dirs: list[str] = []
+        for name in dirs:
+            path = base / name
+            if path.is_symlink():
+                continue
+            if (name in LINKED_READONLY_DIRS and path.is_dir()
+                    and not evidence.sensitive_path(name)):
+                linked.append(str(path.relative_to(root)))
+                continue
+            if name in IGNORED_DIRS or evidence.sensitive_path(name):
+                continue
+            kept_dirs.append(name)
+            (dest / path.relative_to(root)).mkdir(parents=True, exist_ok=True)
+        dirs[:] = kept_dirs
+        src_files: list[str] = []
+        for name in files:
+            path = base / name
+            if name in IGNORED_DIRS or evidence.sensitive_path(name) or path.is_symlink():
+                continue
+            if path.is_file():
+                src_files.append(str(path))
+        for offset in range(0, len(src_files), 200):
+            chunk = src_files[offset:offset + 200]
+            proc = subprocess.run(["cp", "-c", "-p", "--", *chunk, str(target_dir)],
+                                  capture_output=True, text=True, timeout=180)
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or "APFS clone failed")
+    return linked
+
+
+def _copy_isolated(project: Path, dest: Path) -> None:
+    """复制隔离副本：macOS 优先 APFS 克隆，不支持/跨卷时无缝回退 copytree。"""
+    root = Path(project)
+    if sys.platform == "darwin" and shutil.which("cp"):
+        try:
+            linked = _copy_isolated_apfs(root, Path(dest))
+            _link_readonly_dirs(root, Path(dest), linked)
+            return
+        except Exception:
+            shutil.rmtree(dest, ignore_errors=True)
+    _copy_isolated_copytree(root, Path(dest))
+
+
+def _sandbox_command(temp_root: Path, command: str,
+                     extra_write_roots: list[Path] | None = None) -> list[str] | None:
     if sys.platform != "darwin":
         return None
     sb = shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if Path("/usr/bin/sandbox-exec").exists() else None)
     if not sb:
         return None
-    real = str(temp_root.resolve()).replace("\\", "\\\\").replace('"', '\\"')
-    profile = (
-        '(version 1)(allow default)(deny file-write*)'
-        f'(allow file-write* (subpath "{real}"))'
+    roots = [Path(temp_root).resolve()]
+    for root in extra_write_roots or []:
+        resolved = Path(root).resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    rules = []
+    for root in roots:
+        real = str(root).replace("\\", "\\\\").replace('"', '\\"')
+        rules.append(f'(allow file-write* (subpath "{real}"))')
+    profile = "(version 1)(allow default)(deny file-write*)" + "".join(rules) + (
         '(allow file-write* (literal "/dev/null"))'
         '(allow file-write* (literal "/dev/zero"))'
     )
@@ -359,15 +429,30 @@ def _verify_result(status: str, command: str | None, *, ran: bool = False, exit_
     return data
 
 
-def run_verify(project: Path, command: str | None, timeout_sec: int = 120) -> dict[str, Any]:
-    """隔离执行快验并明确区分：unconfigured / isolation_unavailable / cannot_start / failed / passed。"""
+def run_verify(project: Path, command: str | None, timeout_sec: int = 120,
+               cache_dir: Path | None = None, pycache_dir: Path | None = None) -> dict[str, Any]:
+    """隔离执行快验并明确区分：unconfigured / isolation_unavailable / cannot_start / failed / passed。
+
+    单次验证使用独立临时目录（work + tmp，finally 清理）；cache_dir/pycache_dir 可选，
+    直接复用本次任务隔离根内的热缓存（如 work/<id>/cache/<tool> 与 work/<id>/pycache）。
+    """
     if not command or not str(command).strip():
         return _verify_result("unconfigured", command, ran=False, isolated=True, note="未配置验证命令")
+    shared_cache: Path | None = None
+    shared_pycache: Path | None = None
+    if cache_dir is not None:
+        shared_cache = Path(cache_dir)
+        shared_pycache = (Path(pycache_dir) if pycache_dir is not None
+                          else (shared_cache.parent / "pycache" if shared_cache.name == "cache"
+                                else shared_cache / "pycache"))
+        shared_cache.mkdir(parents=True, exist_ok=True)
+        shared_pycache.mkdir(parents=True, exist_ok=True)
     temp_root = Path(tempfile.mkdtemp(prefix="adp-verify-"))
     work = temp_root / "work"
     started = time.time()
     try:
-        sandbox_cmd = _sandbox_command(temp_root, command)
+        extra_roots = [r for r in (shared_cache, shared_pycache) if r is not None]
+        sandbox_cmd = _sandbox_command(temp_root, command, extra_roots)
         if sandbox_cmd is None:
             return _verify_result(
                 "isolation_unavailable", command, ran=False, isolated=False, sandboxed=False,
@@ -378,7 +463,7 @@ def run_verify(project: Path, command: str | None, timeout_sec: int = 120) -> di
         except Exception as exc:
             return _verify_result("cannot_start", command, ran=False, output=f"验证副本创建失败: {exc}",
                                   duration_sec=time.time() - started, isolated=False, sandboxed=True)
-        env = isolated_env(temp_root)
+        env = isolated_env(temp_root, cache_dir=shared_cache, pycache_dir=shared_pycache)
         try:
             proc = subprocess.run(sandbox_cmd, cwd=str(work), capture_output=True, text=True,
                                   timeout=timeout_sec, env=env)
@@ -400,6 +485,50 @@ def verification_passed(verification: dict[str, Any] | None) -> bool:
     return bool(verification and verification.get("status") == "passed"
                 and verification.get("ran") is True and verification.get("exit_code") == 0)
 
+
+
+_VERIFY_ENV_LINE_PATTERNS = (
+    (re.compile(r"^sandbox-exec:\s*", re.I),
+     "sandbox-exec 沙箱执行失败，属于宿主环境限制"),
+    (re.compile(r"\b(?:OSError|PermissionError)\b"),
+     "沙箱/OS 环境报错（OSError/PermissionError），命令可能访问了受限路径或环境资源"),
+    (re.compile(r"\berrno\s*(?:1|13|63)\b", re.I),
+     "沙箱/OS 环境限制（Errno 1/13/63），命令可能硬写沙箱外路径或超出系统限制"),
+    (re.compile(r":\s*operation not permitted\b", re.I),
+     "沙箱写权限受限（Operation not permitted），命令可能硬写沙箱外路径（如 /tmp 或原仓）"),
+    (re.compile(r"(?:^|:\s*)(?:af_unix path too long|socket filename too long)\b", re.I),
+     "AF_UNIX socket 路径过长或系统路径限制，属于宿主环境限制"),
+)
+_VERIFY_ENV_SKIP_LINE = re.compile(
+    r"^(?:assert\b|assertionerror\b|e\s+(?:assert|assertion)|file \"|traceback\b|def\b|class\b|"
+    r"raise\b|return\b|(?:fail|error|failed|ok)\b|[A-Za-z_][\w.\[\]]*\s*=|#)", re.I)
+
+
+def _is_env_error_candidate_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if "assertionerror" in stripped.lower():
+        return False
+    if _VERIFY_ENV_SKIP_LINE.match(stripped):
+        return False
+    if ".py::" in stripped or (stripped.startswith("test_") and " " in stripped):
+        return False
+    return True
+
+
+def detect_verify_environment_error(verification: dict[str, Any] | None) -> str | None:
+    """按行识别真实 OS/沙箱错误，排除断言/测试名/源码行，避免把测试失败误判为环境错。"""
+    if not isinstance(verification, dict) or verification.get("status") != "failed":
+        return None
+    for raw_line in str(verification.get("output") or "").splitlines():
+        if not _is_env_error_candidate_line(raw_line):
+            continue
+        line = raw_line.strip()
+        for pattern, description in _VERIFY_ENV_LINE_PATTERNS:
+            if pattern.search(line):
+                return description
+    return None
 
 REVIEW_FORMAT_FIX_PROMPT = (
     "你的上一条回复无法被严格解析为审查结论。不要重复审查过程，直接给出最终结论：\n"

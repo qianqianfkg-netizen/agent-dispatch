@@ -336,6 +336,23 @@ for line in sys.stdin:
                 "provider": provider, "model": model, "stopReason": "stop"}})
             out({"type": "agent_settled", "aborted": False})
             continue
+        if behavior == "user_echo_then_assistant":
+            out({"type": "message_start", "message": {
+                "role": "user", "content": [{"type": "text", "text": "user prompt echo"}]}})
+            out({"type": "message_end", "message": {
+                "role": "user", "content": [{"type": "text", "text": "user prompt echo"}],
+                "stopReason": "stop"}})
+            time.sleep(float(provider_cfg.get("duration", 0.35)))
+            text = provider_cfg.get("final_text") or scenario.get("final_text") or "USER_ECHO_DONE"
+            out({"type": "message_start", "message": {
+                "role": "assistant", "content": []}})
+            out({"type": "message_update", "message": {
+                "role": "assistant", "content": []}})
+            out({"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": text}],
+                "provider": provider, "model": model, "stopReason": "stop"}})
+            out({"type": "agent_settled", "aborted": False})
+            continue
         if behavior == "hang_silent":
             time.sleep(float(provider_cfg.get("duration", 1.0)))
             text = provider_cfg.get("final_text") or scenario.get("final_text") or "SILENT_DONE"

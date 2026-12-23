@@ -151,9 +151,51 @@ class FailoverUnitTests(unittest.TestCase):
         self.assertTrue(ok, note)
         self.assertEqual(note, "verified")
 
+    def test_equivalence_without_expect_version_never_silently_passes(self) -> None:
+        entry = {"provider": "deepseek", "model": "deepseek-flash"}
+        # 无 expect_version 且 ID 无版本号、无本机显示名 -> 拒绝
+        ok, note = fo.verify_equivalence("deepseek", "deepseek-flash", "deepseek-v4.1-flash", entry, None)
+        self.assertFalse(ok)
+        self.assertEqual(note, "mapping_version_unverified")
+        # 本机显示名核实与 canonical 版本一致 -> 允许
+        ok, note = fo.verify_equivalence("deepseek", "deepseek-flash", "deepseek-v4.1-flash",
+                                          entry, "DeepSeek V4.1 Flash")
+        self.assertTrue(ok, note)
+        # 显示名版本漂移 -> 拒绝
+        ok, note = fo.verify_equivalence("deepseek", "deepseek-flash", "deepseek-v4.1-flash",
+                                          entry, "DeepSeek V4.2 Flash")
+        self.assertFalse(ok)
+        self.assertIn("mapping_display_version_mismatch", note)
+        # 目标模型 ID 自带版本且一致 -> 允许；版本不一致 -> 拒绝
+        id_entry = {"provider": "deepseek", "model": "deepseek-v4.1-flash"}
+        self.assertTrue(fo.verify_equivalence("deepseek", "deepseek-v4.1-flash",
+                                              "deepseek-v4.1-flash", id_entry, None)[0])
+        ok, note = fo.verify_equivalence("deepseek", "deepseek-v4.2-flash",
+                                         "deepseek-v4.1-flash", id_entry, None)
+        self.assertFalse(ok)
+        self.assertEqual(note, "mapping_id_version_mismatch")
+        # 配置映射缺失 expect_version 且无证据：channel_model_for 必须拒绝
+        rows = {("deepseek", "deepseek-flash")}
+        mapped, match = fo.channel_model_for("deepseek", "deepseek-v4.1-flash", rows,
+                                             {"deepseek-v4.1-flash": [entry]}, {})
+        self.assertIsNone(mapped)
+        self.assertIn("equivalence_unverified", match)
+
+    def test_hub_query_permission_error_returns_error(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ad-fo-hub-"))
+        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state",
+                                          hub_query_script=str(tmp / "hub.mjs")))
+        try:
+            with mock.patch.object(Path, "exists", side_effect=PermissionError("denied")):
+                self.assertEqual(sched._hub_query("workbuddy", "deepseek-v4.1-flash"),
+                                 {"status": "error"})
+        finally:
+            sched._watch_stop.set()
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_simulated_catalog_drift_and_missing_evidence_reject_equivalence(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-store-"))
-        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         try:
             agent_dir = tmp / "agent"
             agent_dir.mkdir()
@@ -247,7 +289,7 @@ class FailoverUnitTests(unittest.TestCase):
 
     def test_compact_snapshot_strips_history_and_brief_separates_phases(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-unit-"))
-        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         p3 = None
         try:
             now = time.time()
@@ -280,7 +322,7 @@ class FailoverUnitTests(unittest.TestCase):
             self.assertIn("last_switch", compact)
             self.assertIn("current_provider", compact)
 
-            p3 = P3Scheduler(SchedulerConfig(state_dir=tmp / "state-p3"))
+            p3 = P3Scheduler(SchedulerConfig(state_dir=tmp / "state-p3", hub_query_script=str(tmp / "no-such-hub.mjs")))
             brief_task = {
                 "id": "t-brief", "status": "running", "project": str(tmp),
                 "task_type": "general", "executor": "pi", "allowed_scope": "项目目录内",
@@ -321,8 +363,10 @@ class FailoverUnitTests(unittest.TestCase):
 
     def test_routes_do_not_exempt_paid_and_direct_paid_asks_before_other_channels(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-paid-"))
-        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         try:
+            self.assertIn(str(tmp), sched.cfg.hub_query_script,
+                          "单元测试必须隔离 hub_query_script，禁止访问宿主真实插件路径")
             sched.cfg.routes_configured = True
             sched.cfg.routes["deepseek-v4.1-flash"] = [["deepseek", "deepseek-flash"]]
             sched._catalog_all = lambda: {("deepseek", "deepseek-flash"),
@@ -358,7 +402,7 @@ class FailoverUnitTests(unittest.TestCase):
 
     def test_model_switch_clears_old_paid_approval(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-switch-"))
-        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         try:
             now = time.time()
             task = {
@@ -391,7 +435,7 @@ class FailoverUnitTests(unittest.TestCase):
 
     def test_paid_resume_restores_correct_stage_without_replaying_or_double_round(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-resume-"))
-        sched = P3Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = P3Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         try:
             now = time.time()
             base = {
@@ -486,7 +530,7 @@ class FailoverUnitTests(unittest.TestCase):
 
     def test_pause_saves_stage_and_isolation_fingerprint_and_review_exhausted_offers_paid(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-pause-"))
-        cfg = SchedulerConfig(state_dir=tmp / "state")
+        cfg = SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs"))
         skill = tmp / "review-SKILL.md"
         skill.write_text("# review skill\n", encoding="utf-8")
         cfg.review_skill_path = str(skill)
@@ -587,7 +631,7 @@ class FailoverUnitTests(unittest.TestCase):
         ]
 
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-retry-"))
-        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         p3 = None
         try:
             now = time.time()
@@ -612,7 +656,7 @@ class FailoverUnitTests(unittest.TestCase):
             self.assertEqual(sched._failure_kind_of(task2), "non_channel_error",
                              "最终仍是错误时不得被误吞")
 
-            p3 = P3Scheduler(SchedulerConfig(state_dir=tmp / "state-p3"))
+            p3 = P3Scheduler(SchedulerConfig(state_dir=tmp / "state-p3", hub_query_script=str(tmp / "no-such-hub.mjs")))
             turn, _ = P3Scheduler._review_turn(FakeRpc(retry_ok), 0, "review prompt")
             self.assertTrue(turn["settled"])
             self.assertIsNone(turn["error"])
@@ -634,7 +678,7 @@ class FailoverUnitTests(unittest.TestCase):
 
     def test_failed_review_attempts_record_b2_stats_without_double_count(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ad-fo-review-"))
-        sched = P3Scheduler(SchedulerConfig(state_dir=tmp / "state"))
+        sched = P3Scheduler(SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs")))
         try:
             task = {
                 "id": "t-review-stats", "status": "reviewing", "project": str(tmp),
@@ -1206,9 +1250,13 @@ class FailoverIntegrationTests(P2TestBase):
             self.assertEqual(brief["provider_trail"]["end_provider"], "workbuddy")
             self.assertEqual(brief["provider_trail"]["switch_count"], 1)
             self.assertIn("next_assignment_hint", brief)
-            self.assertTrue(brief["provider_trail"]["switches"])
-            reasons = [s.get("reason") for s in brief["provider_trail"]["switches"]]
+            self.assertTrue(brief["switch_trail"], "切换明细只保留在顶层 switch_trail 一处")
+            reasons = [s.get("reason") for s in brief["switch_trail"]]
             self.assertTrue(any(r for r in reasons))
+            for duplicate in ("switches",):
+                self.assertNotIn(duplicate, brief["provider_trail"])
+                self.assertNotIn(duplicate, brief["provider_trail"]["development"])
+                self.assertNotIn(duplicate, brief["provider_trail"]["review"])
         finally:
             client.close()
 
@@ -1232,8 +1280,10 @@ class FailoverIntegrationTests(P2TestBase):
             self.assertEqual(timed.get("switch_count"), 0)
             self.assertNotIn("user_request", timed)
             self.assertNotIn("switch_trail", timed)
-            self.assertNotIn("switches", timed.get("stats") or {})
-            self.assertIn("get", timed.get("full_snapshot_hint", ""))
+            self.assertNotIn("stats", timed)
+            self.assertNotIn("progress", timed)
+            self.assertIn("无需额外调用 get", timed.get("summary", ""))
+            self.assertLessEqual(len(json.dumps(timed, ensure_ascii=False)), 450)
             full = client.call({"action": "get", "task_id": tid})
             self.assertIn("switch_trail", full)
         finally:

@@ -204,12 +204,12 @@ def mark_actual_start(task: dict[str, Any]) -> None:
         stats["durations"]["accept_to_start_sec"] = round(max(0.0, time.time() - float(accepted)), 3)
 
 
-def record_model_wait(task: dict[str, Any], rt: dict[str, Any], received_monotonic: float | None) -> None:
+def record_model_wait(task: dict[str, Any], rt: dict[str, Any], received_monotonic: float | None) -> bool:
     if rt.get("first_model_event_monotonic") is not None:
-        return
+        return False
     prompt_monotonic = rt.get("prompt_sent_monotonic")
     if not isinstance(prompt_monotonic, (int, float)):
-        return
+        return False
     value = received_monotonic if isinstance(received_monotonic, (int, float)) else time.monotonic()
     wait = max(0.0, float(value) - float(prompt_monotonic))
     rt["first_model_event_monotonic"] = float(value)
@@ -217,6 +217,7 @@ def record_model_wait(task: dict[str, Any], rt: dict[str, Any], received_monoton
     current = stats["durations"].get("model_wait_sec")
     stats["durations"]["model_wait_sec"] = round(
         (float(current) if isinstance(current, (int, float)) else 0.0) + wait, 3)
+    return True
 
 
 def record_switch_stats(task: dict[str, Any], prev_provider: Any, new_provider: Any,

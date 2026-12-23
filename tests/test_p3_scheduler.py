@@ -503,8 +503,20 @@ class P3SchedulerTests(P2TestBase):
             snap = self.wait_until(client, snap["task_id"], timeout=15)
             self.assertFalse(polluted.exists(), "验证命令不得通过绝对路径污染真实项目")
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
-            self.assertIn(snap["decision"]["reason"], ("verification_failed", "verification_missing"))
-            self.assertEqual(len(self.fake_starts()), 2, "验证失败只自动返工一次，不进入 B2 审查")
+            self.assertEqual(snap["decision"]["reason"], "verification_environment_error")
+            self.assertIn("Operation not permitted", snap["verification"]["output"])
+            self.assertTrue(snap["decision"].get("environment_error"))
+            self.assertEqual(len(self.fake_starts()), 1, "环境受限不得盲目打回 B1 返工")
+            self.assertEqual(snap["rework_rounds"], 0)
+            ids = [opt["id"] for opt in snap["decision"]["options"]]
+            self.assertIn("retry_verification", ids)
+            # 修正 verify_command 原地重跑后正常进入审查并完成
+            snap = client.call({"action": "reply", "task_id": snap["task_id"],
+                                "answer": "retry_verification", "verify_command": "true"})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "PASS")
+            self.assertEqual(snap["rework_rounds"], 0)
             self.assertFalse((self.project / "polluted.txt").exists())
         finally:
             client.close()
@@ -895,7 +907,15 @@ class P3SchedulerTests(P2TestBase):
             self.assertEqual(snap["status"], "blocked_needs_decision", snap)
             self.assertEqual(snap["decision"]["reason"], "verification_failed")
             self.assertNotIn("final_brief", snap)
-            self.assertEqual(len(self.fake_starts()), 2, "无改动但快验失败只自动返工一次，不进入审查/完成")
+            self.assertEqual(len(self.fake_starts()), 1, "只读调研不触发自动返工")
+            self.assertEqual(snap["rework_rounds"], 0)
+            # 修正 verify_command 原地重跑不抛 KeyError 且正常完成
+            snap = client.call({"action": "reply", "task_id": snap["task_id"],
+                                "answer": "retry_verification", "verify_command": "true"})
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "NO_CODE_CHANGES")
+            self.assertEqual(snap["changes"]["files"], [])
         finally:
             client.close()
 
@@ -1422,6 +1442,466 @@ class P3SchedulerTests(P2TestBase):
             self.assertIn("调研结论", snap["result"])
         finally:
             client.close()
+
+    def test_verify_environment_error_af_unix_path_too_long_pauses_without_rework(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(
+                client, "python3 -c \"import sys; sys.stderr.write('OSError: [Errno 63] AF_UNIX path too long\\n'); sys.exit(1)\"")
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["decision"]["reason"], "verification_environment_error", snap)
+            self.assertEqual(snap["rework_rounds"], 0)
+            self.assertEqual(len(self.fake_starts()), 1)
+        finally:
+            client.close()
+
+    def test_thinking_defaults_config_override_and_invalid_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            SchedulerConfig(state_dir=self.tmp / "bad", default_thinking="turbo")
+        with self.assertRaises(ValueError):
+            SchedulerConfig(state_dir=self.tmp / "bad2", review_thinking="ultra")
+        with self.assertRaises(ValueError):
+            SchedulerConfig(state_dir=self.tmp / "bad3", review_idle_timeout_sec=0)
+        with self.assertRaises(ValueError):
+            SchedulerConfig(state_dir=self.tmp / "bad4", review_total_timeout_sec=-1)
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "thinking 默认档位", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            starts = self.fake_starts()
+            b1 = [x for x in starts if "--tools" not in x["argv"]][0]
+            b2 = [x for x in starts if "--tools" in x["argv"]][0]
+            for item in (b1, b2):
+                self.assertIn("--thinking", item["argv"])
+                self.assertEqual(item["argv"][item["argv"].index("--thinking") + 1], "medium")
+            # B1 提示语包含合并读取引导
+            prompt = self.fake_prompts()[0]["message"]
+            self.assertIn("read/grep/find", prompt)
+            self.assertIn("减少零碎 bash", prompt)
+
+            # dispatch thinking 覆盖作用于本任务 B1 与独立审查，不改模型
+            self.set_scenario({
+                "p3_b1_steps": [
+                    {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed2\n"},
+                     "final_text": "修复完成2"},
+                ],
+                "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+            })
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "thinking 覆盖", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                "thinking": "low",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            new_starts = [x for x in self.fake_starts()[len(starts):] if "--tools" not in x["argv"]]
+            self.assertEqual(new_starts[0]["argv"][new_starts[0]["argv"].index("--thinking") + 1], "low")
+            self.assertEqual(new_starts[0]["model"], "deepseek-v4.1-flash")
+            review_new = [x for x in self.fake_starts()[len(starts):] if "--tools" in x["argv"]]
+            self.assertEqual(review_new[0]["argv"][review_new[0]["argv"].index("--thinking") + 1], "low",
+                             "任务级 thinking 显式覆盖同时作用于 B1 与独立审查")
+
+            # 非法 thinking 不静默纠正，直接拒绝
+            bad = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "非法档位", "acceptance": ["完成"],
+                "model": "deepseek-v4.1-flash", "thinking": "turbo",
+            })
+            self.assertEqual(bad["status"], "failed", bad)
+            self.assertIn("thinking 非法", bad["error"])
+        finally:
+            client.close()
+
+    def test_review_thinking_comes_from_config(self) -> None:
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg["default_thinking"] = "low"
+        cfg["review_thinking"] = "high"
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = self.dispatch_bugfix(client, "true")
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            starts = self.fake_starts()
+            b1 = [x for x in starts if "--tools" not in x["argv"]][0]
+            b2 = [x for x in starts if "--tools" in x["argv"]][0]
+            self.assertEqual(b1["argv"][b1["argv"].index("--thinking") + 1], "low")
+            self.assertEqual(b2["argv"][b2["argv"].index("--thinking") + 1], "high")
+        finally:
+            client.close()
+
+    def test_sandbox_allows_task_cache_and_pycache_and_denies_project_writes(self) -> None:
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        cfg.hub_query_script = str(self.tmp / "no-such-hub.mjs")
+        sched = P3Scheduler(cfg)
+        try:
+            task = {"id": "sandbox-cache", "project": str(self.project),
+                    "allowed_scope": "项目目录内", "task_type": "general"}
+            with mock.patch.dict(os.environ, self.env, clear=False):
+                self.assertIsNone(sched._ensure_workspace(task))
+            wrapped = sched._wrap_pi_command(task, ["/bin/true"])
+            profile = wrapped[2]
+            workdir = Path(sched._staging[task["id"]]["workdir"]).resolve()
+            self.assertIn(str(workdir.parent / "cache"), profile)
+            self.assertIn(str(workdir.parent / "pycache"), profile)
+            cmd = sched._wrap_pi_command(task, [
+                "/bin/sh", "-c",
+                f"echo ok > '{workdir.parent / 'cache'}/warm' && echo ok > '{workdir.parent / 'pycache'}/warm'"])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((workdir.parent / "cache" / "warm").is_file())
+            self.assertTrue((workdir.parent / "pycache" / "warm").is_file())
+
+            # research 只读模式：允许任务临时缓存，但绝对禁止写原仓
+            research = {"id": "research-ro", "project": str(self.project),
+                        "allowed_scope": "项目目录内", "task_type": "research",
+                        "readonly_research": True}
+            ro_wrapped = sched._wrap_pi_command(research, [
+                "/bin/sh", "-c", f"echo bad > '{self.project}/evil.txt'"])
+            self.assertNotIn(str(self.project.resolve()), ro_wrapped[2])
+            denied = subprocess.run(ro_wrapped, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse((self.project / "evil.txt").exists())
+            self.assertFalse((self.state_dir / "work" / research["id"] / "workspace").exists())
+        finally:
+            sched._watch_stop.set()
+
+    def test_run_verify_passes_task_cache_dir(self) -> None:
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        cfg.hub_query_script = str(self.tmp / "no-such-hub.mjs")
+        sched = P3Scheduler(cfg)
+        try:
+            workdir = self.tmp / "work" / "tid-cache" / "workspace"
+            workdir.mkdir(parents=True)
+            sched._staging["tid-cache"] = {"workdir": str(workdir)}
+            seen = {}
+
+            def fake_verify(project, command, **kwargs):
+                seen.update(kwargs)
+                return {"status": "passed"}
+
+            task = {"id": "tid-cache", "project": str(self.project), "verify_command": "true"}
+            with sched._lock_for("tid-cache"), mock.patch.object(ph, "run_verify", side_effect=fake_verify):
+                res = sched._run_verify(task, self.project)
+            self.assertEqual(res["status"], "passed")
+            self.assertEqual(Path(seen["cache_dir"]), workdir.parent / "cache")
+            self.assertEqual(Path(seen["pycache_dir"]), workdir.parent / "pycache")
+            # 与 B1 的隔离环境共享同一套 cache/<tool> 与 pycache 路径
+            b1_env = ph.isolated_env(workdir.parent)
+            verify_env = ph.isolated_env(self.tmp / "single-verify-tmp",
+                                         cache_dir=seen["cache_dir"], pycache_dir=seen["pycache_dir"])
+            self.assertEqual(verify_env["XDG_CACHE_HOME"], b1_env["XDG_CACHE_HOME"])
+            self.assertEqual(verify_env["PYTHONPYCACHEPREFIX"], b1_env["PYTHONPYCACHEPREFIX"])
+            self.assertEqual(verify_env["XDG_CACHE_HOME"], str(workdir.parent / "cache" / "xdg"))
+            self.assertEqual(verify_env["PYTHONPYCACHEPREFIX"], str(workdir.parent / "pycache"))
+        finally:
+            sched._watch_stop.set()
+
+    def test_research_skips_copy_and_write_lock_and_uses_readonly_tools(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "long_tool", "duration": 0.9,
+                                                "final_text": "调研结论"}},
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "只读调研", "acceptance": ["给结论"],
+                "task_type": "research", "model": "deepseek-v4.1-flash",
+            })
+            tid = snap["task_id"]
+            self.assertEqual(snap["status"], "running", snap)
+            self.assertFalse((self.state_dir / "work" / tid / "workspace").exists(),
+                             "research 不应复制隔离工作副本")
+            locks_dir = self.state_dir / "locks"
+            self.assertFalse(locks_dir.exists() and any(locks_dir.iterdir()),
+                             "research 不应获取仓库写锁")
+            self.assertIsNone(snap.get("executor_workdir"))
+            starts = self.fake_starts()
+            self.assertEqual(len(starts), 1)
+            argv = starts[0]["argv"]
+            self.assertIn("--tools", argv)
+            self.assertEqual(argv[argv.index("--tools") + 1], "read,grep,find,ls")
+            self.assertIn("--no-mcp", argv)
+            self.assertEqual(Path(starts[0]["cwd"]).resolve(), self.project.resolve())
+            # 运行期间外部/并发写入共享原仓，不得归属为本次调研改动
+            (self.project / "external-writer.txt").write_text("concurrent\n", encoding="utf-8")
+            snap = self.wait_until(client, tid, timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            self.assertEqual(snap["review_verdict"], "NO_CODE_CHANGES")
+            self.assertEqual(snap["final_brief"]["review"]["rounds"], 0)
+            self.assertEqual(snap["changes"]["files"], [], "共享原仓外部变动不得归属给只读调研")
+            self.assertNotIn("external-writer.txt", snap["changes"]["files"])
+            self.assertIn("调研结论", snap["result"])
+            self.assertFalse((self.state_dir / "work" / tid).exists(), "终态应清理只读临时目录")
+        finally:
+            client.close()
+
+    def test_non_git_large_baseline_externalized_to_disk(self) -> None:
+        bigproj = self.tmp / "bigproj"
+        bigproj.mkdir()
+        for i in range(220):
+            (bigproj / f"f{i:03d}.txt").write_text(f"v{i}\n", encoding="utf-8")
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        cfg.hub_query_script = str(self.tmp / "no-such-hub.mjs")
+        sched = P3Scheduler(cfg)
+        try:
+            task = {"id": "big-base", "project": str(bigproj),
+                    "allowed_scope": "项目目录内", "task_type": "general"}
+            with mock.patch.dict(os.environ, self.env, clear=False):
+                error = sched._ensure_workspace(task)
+            self.assertIsNone(error)
+            ref = task["baseline"]
+            self.assertIn("external_path", ref)
+            self.assertGreaterEqual(ref["entry_count"], 220)
+            self.assertNotIn("entries", ref)
+            baseline_path = Path(ref["external_path"])
+            self.assertTrue(baseline_path.is_file())
+            self.assertEqual(baseline_path.parent, self.state_dir / "work" / "big-base")
+            loaded = sched._baseline_of(task)
+            self.assertGreaterEqual(len(loaded["entries"]), 220)
+            self.assertLess(len(json.dumps(task, ensure_ascii=False)), 4096,
+                            "主任务 JSON 中的 baseline 只保留路径与摘要")
+        finally:
+            sched._watch_stop.set()
+
+    def test_model_wait_sec_records_first_model_response(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "hang_silent", "duration": 0.4,
+                                                "final_text": "MW_DONE"}},
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "统计模型等待", "acceptance": ["完成"],
+                "task_type": "research", "model": "deepseek-v4.1-flash",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            wait = snap["stats"]["durations"]["model_wait_sec"]
+            self.assertIsInstance(wait, (int, float), snap["stats"]["durations"])
+            self.assertGreaterEqual(wait, 0.2, f"首包模型等待应真实记录: {wait}")
+        finally:
+            client.close()
+
+    def test_low_risk_change_gets_focused_review_guidance(self) -> None:
+        self.seed_hub("both_available")
+        (self.project / "README.md").write_text("# fixture\n", encoding="utf-8")
+        self.set_scenario({
+            "p3_b1_steps": [
+                {"write_files": {"README.md": "# fixture\nupdated doc\n"}, "final_text": "文档更新"},
+            ],
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "更新文档", "acceptance": ["README 更新"],
+                "task_type": "general", "model": "deepseek-v4.1-flash",
+                "allowed_scope": ["README.md"], "verify_command": "true",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=20)
+            self.assertEqual(snap["status"], "completed", snap)
+            review_prompt = self.fake_prompts()[-1]["message"]
+            self.assertIn("低风险聚焦快审", review_prompt)
+        finally:
+            client.close()
+
+    def test_review_turn_dual_timeout_idle_vs_total(self) -> None:
+        class FakeProc:
+            def poll(self):
+                return None
+
+        class SilentRpc:
+            proc = FakeProc()
+            def send(self, obj):
+                return True
+            def snapshot(self, cursor):
+                return [], cursor
+
+        class ActiveRpc:
+            proc = FakeProc()
+            def send(self, obj):
+                return True
+            def snapshot(self, cursor):
+                return [{"type": "message_update", "usage": {}}], cursor
+
+        started = time.time()
+        silent_turn, _ = P3Scheduler._review_turn(
+            SilentRpc(), 0, "prompt", idle_timeout=0.15, total_timeout=2.0)
+        self.assertEqual(silent_turn.get("timeout_reason"), "idle")
+        self.assertFalse(silent_turn["settled"])
+        self.assertLess(time.time() - started, 0.8)
+        self.assertIn("无任何事件", silent_turn["error"])
+
+        started = time.time()
+        active_turn, _ = P3Scheduler._review_turn(
+            ActiveRpc(), 0, "prompt", idle_timeout=0.25, total_timeout=0.35)
+        self.assertEqual(active_turn.get("timeout_reason"), "total")
+        self.assertFalse(active_turn["settled"])
+        self.assertLess(time.time() - started, 0.9)
+        self.assertIn("总时长达到上限", active_turn["error"])
+        # 超时不当作渠道故障自动换渠道
+        self.assertFalse(p3_mod.fo.review_channel_failure(
+            {"error": active_turn["error"], "timeout_reason": "total", "settled": False})[0])
+
+
+    def test_research_falls_back_to_isolated_copy_without_sandbox_exec(self) -> None:
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        cfg.hub_query_script = str(self.tmp / "no-such-hub.mjs")
+        sched = P3Scheduler(cfg)
+        try:
+            task = {"id": "research-fallback", "project": str(self.project),
+                    "allowed_scope": "项目目录内", "task_type": "research"}
+            with mock.patch.object(sched, "_sandbox_executable", return_value=None):
+                sched._prepare_task(task, {})
+            self.assertFalse(task["readonly_research"], "无 sandbox-exec 时禁止免拷贝直跑")
+            self.assertTrue(sched._requires_write_lock(task))
+            with mock.patch.dict(os.environ, self.env, clear=False):
+                self.assertIsNone(sched._ensure_workspace(task))
+            staging = sched._staging.get("research-fallback")
+            self.assertIsNotNone(staging)
+            self.assertTrue((Path(staging["workdir"]) / "src" / "app.py").is_file())
+            extra = sched._extra_pi_args(task)
+            self.assertNotIn("--no-mcp", extra)
+        finally:
+            sched._watch_stop.set()
+
+    def test_model_wait_ignores_user_echo_and_records_delayed_assistant_response(self) -> None:
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "user_echo_then_assistant",
+                                                "duration": 0.35, "final_text": "ECHO_DONE"}},
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "模型等待过滤用户回显", "acceptance": ["完成"],
+                "task_type": "research", "model": "deepseek-v4.1-flash",
+            })
+            snap = self.wait_until(client, snap["task_id"], timeout=15)
+            self.assertEqual(snap["status"], "completed", snap)
+            wait = snap["stats"]["durations"]["model_wait_sec"]
+            self.assertIsInstance(wait, (int, float), snap["stats"]["durations"])
+            self.assertGreaterEqual(wait, 0.25, f"不得把 user 回显计为模型首包: {wait}")
+            disk = json.loads((self.state_dir / f"{snap['task_id']}.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk["stats"]["durations"]["model_wait_sec"], wait)
+        finally:
+            client.close()
+
+    def test_external_baseline_integrity_missing_corrupt_or_outside_pauses(self) -> None:
+        bigproj = self.tmp / "bigproj-integrity"
+        bigproj.mkdir()
+        for i in range(210):
+            (bigproj / f"f{i:03d}.txt").write_text(f"v{i}\n", encoding="utf-8")
+        cfg = SchedulerConfig.load(self.state_dir, str(self.config_path))
+        cfg.hub_query_script = str(self.tmp / "no-such-hub.mjs")
+        sched = P3Scheduler(cfg)
+        try:
+            task = {"id": "big-integrity", "project": str(bigproj),
+                    "allowed_scope": "项目目录内", "task_type": "general"}
+            with mock.patch.dict(os.environ, self.env, clear=False):
+                self.assertIsNone(sched._ensure_workspace(task))
+            ref = task["baseline"]
+            path = Path(ref["external_path"])
+            self.assertEqual(sched._baseline_of(task)["entries"].keys() >= {"f000.txt"}, True)
+            # 内容损坏 -> sha 校验失败
+            original = path.read_bytes()
+            path.write_text('{"is_git": false, "entries": {}}', encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                sched._baseline_of(task)
+            self.assertIn("sha256", str(ctx.exception))
+            self.assertIn("sha256", sched._verify_isolation_integrity(
+                task, sched._staging["big-integrity"]) or "")
+            _, recover_err = sched._recover_staging(task)
+            self.assertIn("sha256", recover_err or "")
+            # 文件缺失
+            path.unlink()
+            with self.assertRaises(RuntimeError) as ctx:
+                sched._baseline_of(task)
+            self.assertIn("缺失", str(ctx.exception))
+            # 路径越界（不在当前任务 work/<id> 内）
+            evil = self.tmp / "evil-baseline.json"
+            evil.write_bytes(original)
+            task["baseline"] = {**ref, "external_path": str(evil)}
+            with self.assertRaises(RuntimeError) as ctx:
+                sched._baseline_of(task)
+            self.assertIn("不在当前任务隔离目录内", str(ctx.exception))
+            self.assertIn("不在当前任务隔离目录内",
+                          sched._verify_isolation_integrity(task, sched._staging["big-integrity"]) or "")
+        finally:
+            sched._watch_stop.set()
+
+    def test_low_risk_excludes_deleted_symlink_and_truncated_diff(self) -> None:
+        base_task = {"project": str(self.project), "verification": {"status": "passed", "ran": True, "exit_code": 0}}
+        self.assertTrue(P3Scheduler._is_low_risk_change(
+            base_task, {"files": ["README.md"], "deleted": []}, "--- a\n+++ b\n+x\n"))
+        self.assertFalse(P3Scheduler._is_low_risk_change(
+            base_task, {"files": ["src/app.py"], "deleted": ["old.py"]}, "--- a\n+++ b\n+x\n"))
+        self.assertFalse(P3Scheduler._is_low_risk_change(
+            base_task, {"files": ["README.md"], "deleted": []},
+            "--- a\n+++ b\n+x\n[仅展示部分差异，请逐文件核实]"))
+        link = self.project / "link.md"
+        link.symlink_to(self.tmp / "somewhere.md")
+        self.assertFalse(P3Scheduler._is_low_risk_change(
+            base_task, {"files": ["link.md"], "deleted": []}, "--- a\n+++ b\n+x\n"))
+
+    def test_detect_verify_environment_error_line_based_no_false_positive(self) -> None:
+        self.assertIsNone(ph.detect_verify_environment_error({
+            "status": "failed",
+            "output": (
+                "tests/test_env.py::test_operation_not_permitted FAILED\n"
+                "    assert 'operation not permitted' in message\n"
+                "E   AssertionError: expected OSError / AF_UNIX path too long mention\n"
+                "    raise PermissionError('not a real sandbox failure')\n"
+            ),
+        }))
+        self.assertIsNotNone(ph.detect_verify_environment_error({
+            "status": "failed",
+            "output": "OSError: [Errno 63] AF_UNIX path too long",
+        }))
+        self.assertIsNotNone(ph.detect_verify_environment_error({
+            "status": "failed",
+            "output": "bash: /tmp/x: Operation not permitted",
+        }))
+        self.assertIsNotNone(ph.detect_verify_environment_error({
+            "status": "failed",
+            "output": "sandbox-exec: sandbox_apply: Operation not permitted",
+        }))
 
 
 if __name__ == "__main__":
