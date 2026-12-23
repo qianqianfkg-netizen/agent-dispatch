@@ -111,7 +111,7 @@ class SchedulerConfig:
     default_thinking: str = "low"
     review_thinking: str = "low"
     review_idle_timeout_sec: float = 120.0
-    review_total_timeout_sec: float = 360.0
+    review_total_timeout_sec: float = 1200.0
     bugfix_skill_path: str = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
     review_skill_path: str = "/Users/qianqian/Workspace/skills/oil-code-review/SKILL.md"
     approval_ttl_sec: float = 300.0

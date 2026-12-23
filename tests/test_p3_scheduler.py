@@ -1746,6 +1746,12 @@ class P3SchedulerTests(P2TestBase):
             client.close()
 
     def test_review_turn_dual_timeout_idle_vs_total(self) -> None:
+        default_cfg = SchedulerConfig(state_dir=self.tmp / "defaults")
+        self.assertEqual(default_cfg.review_idle_timeout_sec, 120.0)
+        self.assertEqual(default_cfg.review_total_timeout_sec, 1200.0)
+        self.assertEqual(p3_mod.DEFAULT_REVIEW_IDLE_TIMEOUT_SEC, 120.0)
+        self.assertEqual(p3_mod.DEFAULT_REVIEW_TOTAL_TIMEOUT_SEC, 1200.0)
+
         class FakeProc:
             def poll(self):
                 return None

@@ -28,7 +28,7 @@ else:
 
 BUGFIX_TYPES = {"bugfix", "bug_fix", "bug"}
 DEFAULT_REVIEW_IDLE_TIMEOUT_SEC = 120.0
-DEFAULT_REVIEW_TOTAL_TIMEOUT_SEC = 360.0
+DEFAULT_REVIEW_TOTAL_TIMEOUT_SEC = 1200.0
 PAUSE_REASONS = {
     "verification_failed", "verification_missing", "verification_environment_error", "review_skill_missing",
     "review_interrupted", "review_unparseable_verdict", "review_cannot_verify",
