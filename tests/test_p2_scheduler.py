@@ -101,6 +101,7 @@ class P2TestBase(unittest.TestCase):
             "node_bin": PY,
             "hub_query_script": str(FAKE_HUB_QUERY),
             "session_dir": str(self.sessions_dir),
+            "review_models": [],
         }), encoding="utf-8")
         self.fake_catalog.write_text(json.dumps(DEFAULT_CATALOG), encoding="utf-8")
         self.set_scenario({})

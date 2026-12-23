@@ -31,6 +31,13 @@ DEFAULT_MODEL_SHORTCUTS: dict[str, str] = {
     "hy": "dynamic:hy",
 }
 
+# B2 独立只读审查默认使用异构模型主备路由（按顺序尝试，渠道故障才切换）。
+# 显式配置 [] 或任务传 review_model="same" 时回退为与 B1 同款锁定模型。
+DEFAULT_REVIEW_MODELS: list[list[str]] = [
+    ["opencode-go", "kimi-k3.1-pro"],
+    ["workbuddy", "minimax-m4"],
+]
+
 # Pi 本机目录：ds 的 deepseek-flash 显示名是 DeepSeek V4.1 Flash，因此仅在显示名
 # 核实为 4.1 时允许作为 deepseek-v4.1-flash 的可信等价；显示名漂移（如未来 4.2）
 # 会被拒绝，避免盲目映射导致降级/错配。
@@ -96,6 +103,126 @@ def normalize_provider_list(values: Any, aliases: dict[str, str] | None = None) 
         if provider not in known:
             known.append(provider)
     return known, skipped
+
+
+_REVIEW_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def _known_provider_token(value: str, aliases: dict[str, str] | None = None) -> bool:
+    table = aliases if isinstance(aliases, dict) else DEFAULT_PROVIDER_ALIASES
+    key = value.strip()
+    if not key:
+        return False
+    lowered = key.lower()
+    return key in table or lowered in {str(k).lower() for k in table} or key in table.values() \
+        or lowered in {str(v).lower() for v in table.values()}
+
+
+def _validate_review_model_name(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"审查模型非法：{value!r}（需要非空模型 id）")
+    model = value.strip()
+    if not model or model.lower() == "same" or not _REVIEW_MODEL_RE.match(model):
+        raise ValueError(f"审查模型非法：{value!r}（需要明确的模型 id）")
+    return model
+
+
+def _parse_review_model_entry(entry: Any, aliases: dict[str, str] | None = None) -> list[str]:
+    """解析单个审查候选：`op-kimi-k3.1-pro`、`opencode-go/kimi-k3.1-pro` 或 [provider, model]。"""
+    table = aliases if isinstance(aliases, dict) else DEFAULT_PROVIDER_ALIASES
+    if isinstance(entry, (list, tuple)):
+        if len(entry) != 2 or not all(isinstance(item, str) and item.strip() for item in entry):
+            raise ValueError(f"审查模型候选非法：{entry!r}（需要 [provider, model] 两个非空字符串）")
+        provider_raw, model_raw = entry[0].strip(), entry[1].strip()
+        provider = resolve_alias(provider_raw, table)
+        if provider is None or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", provider):
+            raise ValueError(f"审查模型渠道非法：{provider_raw!r}")
+        model = _validate_review_model_name(model_raw)
+        return [provider, model]
+    if not isinstance(entry, str):
+        raise ValueError(f"审查模型候选非法：{entry!r}（需要字符串或 [provider, model]）")
+    raw = entry.strip()
+    if not raw:
+        raise ValueError("审查模型候选不能为空")
+    if raw.lower() == "same" or _known_provider_token(raw, table):
+        # provider-only（或 same）不是完整的渠道+模型候选
+        raise ValueError(f"审查模型候选非法：{entry!r}（需要 渠道+模型，例如 op-kimi-k3.1-pro 或 opencode-go/kimi-k3.1-pro）")
+    head, tail = split_model_shorthand(raw, table)
+    if head is None:
+        lowered_values = {str(v).lower(): str(v) for v in table.values()}
+        for provider in sorted(set(table.values()), key=len, reverse=True):
+            for sep in ("/", "-"):
+                prefix = provider + sep
+                if raw.lower().startswith(prefix.lower()) and len(raw) > len(prefix):
+                    head, tail = provider, raw[len(prefix):]
+                    break
+            if head is not None:
+                break
+        if head is None and raw.split("/", 1)[0].lower() in lowered_values and "/" in raw:
+            head = lowered_values[raw.split("/", 1)[0].lower()]
+            tail = raw.split("/", 1)[1]
+    if head is None:
+        raise ValueError(f"审查模型候选非法：{entry!r}（必须带渠道前缀或 [provider, model]）")
+    provider = resolve_alias(head, table)
+    if provider is None or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", provider):
+        raise ValueError(f"审查模型渠道非法：{head!r}")
+    model = _validate_review_model_name(tail)
+    return [provider, model]
+
+
+def _looks_like_review_pair(value: Any, aliases: dict[str, str] | None = None) -> bool:
+    return (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(isinstance(item, str) and item.strip() for item in value)
+            and _known_provider_token(value[0], aliases))
+
+
+def normalize_review_models(value: Any,
+                            aliases: dict[str, str] | None = None) -> list[list[str]]:
+    """把 review_models 配置/参数规范化为有序 [[provider, model], ...]；[] 表示沿用 B1 同款。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("review_models 不能为空字符串（沿用 B1 同款请显式使用 [] 或 same）")
+        if raw.lower() == "same":
+            return []
+        parts = [part.strip() for part in raw.split(",")]
+        if any(not part for part in parts):
+            raise ValueError(f"review_models 非法：{value!r}")
+        return [_parse_review_model_entry(part, aliases) for part in parts]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"review_models 非法：{value!r}（需要数组）")
+    if len(value) == 0:
+        return []
+    if all(isinstance(item, str) and item.strip().lower() == "same" for item in value):
+        if len(value) == 1:
+            return []
+        raise ValueError(f"review_models 非法：{value!r}")
+    if _looks_like_review_pair(value, aliases):
+        return [_parse_review_model_entry(list(value), aliases)]
+    normalized: list[list[str]] = []
+    for item in value:
+        if isinstance(item, str) and item.strip().lower() == "same":
+            raise ValueError("review_models 中不能混用 same 与其他候选")
+        if isinstance(item, str) and "," in item:
+            raise ValueError(f"review_models 单个候选不能包含逗号：{item!r}")
+        normalized.append(_parse_review_model_entry(item, aliases))
+    return normalized
+
+
+def normalize_review_model(value: Any, aliases: dict[str, str] | None = None) -> list[list[str]]:
+    """解析任务级单个 review_model；`same` 返回 [] 表示强制与开发同款。"""
+    if not isinstance(value, str):
+        raise ValueError(f"review_model 非法：{value!r}（需要字符串）")
+    raw = value.strip()
+    if not raw:
+        raise ValueError("review_model 不能为空字符串")
+    if raw.lower() == "same":
+        return []
+    if "," in raw:
+        raise ValueError("review_model 只接受单个渠道+模型；多个备选请用 review_models")
+    return [_parse_review_model_entry(raw, aliases)]
 
 
 def split_model_shorthand(model_request: Any,

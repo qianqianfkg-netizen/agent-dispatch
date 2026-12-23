@@ -54,6 +54,7 @@ DEFAULT_PAID_FALLBACKS: dict[str, list[list[str]]] = {
     "deepseek-v4.1-flash": [["deepseek", "deepseek-flash"]],
     "deepseek-v4-pro": [["deepseek", "deepseek-pro"]],
 }
+DEFAULT_REVIEW_MODELS: list[list[str]] = fo.DEFAULT_REVIEW_MODELS
 COMPLETED_STATUSES = {"completed", "failed", "blocked_needs_decision", "cancelled", "waiting_question"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 DEFAULT_MAX_WAIT_SEC = 240.0
@@ -107,8 +108,8 @@ class SchedulerConfig:
     hub_query_script: str = HUB_QUERY_SCRIPT
     session_dir: str | None = None
     default_model: str = "deepseek-v4.1-flash"
-    default_thinking: str = "medium"
-    review_thinking: str = "medium"
+    default_thinking: str = "low"
+    review_thinking: str = "low"
     review_idle_timeout_sec: float = 120.0
     review_total_timeout_sec: float = 360.0
     bugfix_skill_path: str = "/Users/qianqian/Workspace/skills/oil-bug-fix/SKILL.md"
@@ -127,12 +128,16 @@ class SchedulerConfig:
     model_equivalents: dict[str, list[dict[str, Any]]] = field(
         default_factory=lambda: copy.deepcopy(fo.DEFAULT_MODEL_EQUIVALENTS))
     models_store_path: str | None = None
+    review_models: list[list[str]] = field(
+        default_factory=lambda: copy.deepcopy(fo.DEFAULT_REVIEW_MODELS))
 
     def __post_init__(self) -> None:
         validate_thinking(self.default_thinking, "default_thinking")
         validate_thinking(self.review_thinking, "review_thinking")
         validate_positive_timeout(self.review_idle_timeout_sec, "review_idle_timeout_sec")
         validate_positive_timeout(self.review_total_timeout_sec, "review_total_timeout_sec")
+        # 允许构造时传简写/字符串/列表形式，统一规范化并拒绝非法格式
+        self.review_models = fo.normalize_review_models(self.review_models, self.provider_aliases)
 
     @classmethod
     def load(cls, state_dir: str | Path, config_path: str | None = None) -> "SchedulerConfig":
@@ -185,6 +190,8 @@ class SchedulerConfig:
                 for key, value in data["model_equivalents"].items():
                     merged_equiv[str(key)] = value if isinstance(value, list) else []
                 cfg.model_equivalents = merged_equiv
+            if "review_models" in data and data["review_models"] is not None:
+                cfg.review_models = fo.normalize_review_models(data["review_models"], cfg.provider_aliases)
         return cfg
 
 
@@ -2231,12 +2238,29 @@ class Scheduler:
         except ValueError as exc:
             thinking = self.cfg.default_thinking
             thinking_error = str(exc)
+        raw_review_model = args.get("review_model")
+        raw_review_models = args.get("review_models")
+        has_review_model_arg = raw_review_model not in (None, "")
+        try:
+            if has_review_model_arg and raw_review_models is not None:
+                raise ValueError("review_model 与 review_models 不能同时指定")
+            if has_review_model_arg:
+                review_models = fo.normalize_review_model(raw_review_model, aliases)
+            elif raw_review_models is not None:
+                review_models = fo.normalize_review_models(raw_review_models, aliases)
+            else:
+                review_models = copy.deepcopy(self.cfg.review_models)
+            review_models_error = None
+        except ValueError as exc:
+            review_models = copy.deepcopy(self.cfg.review_models)
+            review_models_error = str(exc)
         task: dict[str, Any] = {
             "id": task_id, "status": "created", "project": project,
             "user_request": str(args.get("user_request") or ""),
             "acceptance": acceptance or [], "task_type": args.get("task_type") or "general",
             "allowed_scope": args.get("allowed_scope", "项目目录内"), "executor": executor,
             "model": model, "thinking": thinking if has_thinking_override else None,
+            "review_models": review_models,
             "locked_provider": locked_provider,
             "start_provider": start_provider if start_only else None,
             "provider_order": order_resolved,
@@ -2253,6 +2277,12 @@ class Scheduler:
             task["status"] = "failed"
             task["current_step"] = "failed"
             task["error"] = thinking_error
+            self._save(task)
+            return self._snapshot(task)
+        if review_models_error is not None:
+            task["status"] = "failed"
+            task["current_step"] = "failed"
+            task["error"] = review_models_error
             self._save(task)
             return self._snapshot(task)
         # 先校验执行器与项目目录，再准备隔离副本（避免非法执行器/不存在目录触发无谓拷贝）

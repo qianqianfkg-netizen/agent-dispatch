@@ -6,7 +6,8 @@
 ## 一、当前基线
 - P0–P6 与「审查隐患修复 + 耗时/Token 优化」已落地；执行器仅支持 Pi，双端共享 daemon（`~/.local/state/agent-dispatch`）。
 - 已去除 daemon `os.chdir` socket 补丁；`_hub_query` 权限错误返回 error；等价映射缺版本证据拒绝；测试 Hub 改为本地 fixture。
-- Pi 显式传 `--thinking`（配置默认 medium，可按任务覆盖）；B1 沙箱放行任务 `cache/pycache`，快验复用任务缓存并区分环境错误暂停。
+- Pi 显式传 `--thinking`（默认 `low`，规则：平时 low、疑难/高风险 high，可按任务覆盖）；B1 沙箱放行 `cache/pycache`，快验复用缓存并区分环境错误。
+- B2 默认异构审查：`opencode-go/kimi-k3.1-pro → workbuddy/minimax-m4`（`review_models`/`review_model` 可配，`same`/`[]` 回退同款）；审查独立维护模型不覆写 B1，全不可用暂停 `review_interrupted`，返工沿用 B1。
 - 审查双阈值超时（静默 120s / 总上限 360s，可配），Diff 带 3 行上下文，低风险改动注入聚焦快审；wait 默认上限 240s 且活跃超时返回 ~370 字符扁平快照。
 - macOS 隔离副本优先 APFS 克隆失败回退 copytree；`research` 纯只读免拷贝免写锁；大非 Git 基线外置 `work/<id>/baseline.json`；`model_wait_sec` 已记录。
 
@@ -24,7 +25,8 @@
 ## 四、近期里程碑
 | 日期 | 提交 | 内容 |
 |---|---|---|
-| 2026-12-23 | 已提交 | P6 审查隐患修复 + 耗时/Token 优化复审收口完成；全量 191 项测试通过。 |
+| 2026-12-23 | 已提交 | 默认 thinking=low；B2 默认异构主审 kimi-k3.1-pro → 备选 minimax-m4，不串味 B1。 |
+| 2026-12-23 | 3e93769 | P6 审查隐患修复 + 耗时/Token 优化；全量 191 项通过。 |
 | 2026-12-23 | 1fc7c93 | 落地同模型 Provider 故障转移与独立审查返工修复。 |
 | 2026-12-22 | 2df280b | 调度器并发/隔离验证/自动恢复修复。 |
 | 2026-12-22 | d7a6766 | 等待/监工增强：可配 wait、精简快照、supervisor、长结果保护。 |
@@ -32,5 +34,5 @@
 ## 五、最近实测基线
 | 检查项 | 日期 | 范围 | 命令 | 结果 |
 |---|---|---|---|---|
-| 全量测试 | 2026-12-23 | 7 套 191 项 | `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests python3.12 -m unittest tests.test_failover tests.test_p2_scheduler tests.test_p3_evidence tests.test_p3_scheduler tests.test_wait_supervisor tests.test_p4_scheduler tests.test_p5_scheduler` | 191/191 通过，121.5s |
+| 全量测试 | 2026-12-23 | 7 套 200 项 | `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests python3.12 -m unittest tests.test_failover tests.test_p2_scheduler tests.test_p3_evidence tests.test_p3_scheduler tests.test_wait_supervisor tests.test_p4_scheduler tests.test_p5_scheduler` | 200/200 通过，149.7s |
 | 静态检查 | 2026-12-23 | src+tests+tools | `PYTHONPYCACHEPREFIX=/tmp/adpyc python3.12 -m py_compile src/agent_dispatch/*.py tests/*.py tools/*.py` + AST parse | 通过 |

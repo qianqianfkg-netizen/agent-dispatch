@@ -3,7 +3,7 @@
 跨 Agent 派活与验收调度器：用户只跟 Codex 或 Antigravity（AGY）沟通一次，A 发出一次任务，Pi 负责开发、自测与返工，独立只读会话负责审查，正常完成只回一份简报。
 
 - **做什么**：把「A 派活 → 调度器选路 → B1 执行 → 独立快验 → B2 审查 → 简报」串成一条可靠流水线，卡住或需要拍板时才打断用户。
-- **当前状态**：P0–P5 已落地；P6 轻量通用同模型 Provider Failover 已实现并通过隔离 fake Pi 自动化验证（见 [docs/P6_VERIFICATION.md](docs/P6_VERIFICATION.md)）。阶段规划见 [PLAN.md](PLAN.md)，历次实测见 `docs/`。
+- **当前状态**：P0–P5 已落地；P6 轻量通用同模型 Provider Failover 已实现并通过隔离 fake Pi 自动化验证（见 [docs/P6_VERIFICATION.md](docs/P6_VERIFICATION.md)）。当前默认 `thinking=low`；B2 独立审查默认异构模型主备路由 `opencode-go/kimi-k3.1-pro → workbuddy/minimax-m4`（可配置/可按任务覆盖，全不可用暂停不静默回退开发模型）。阶段规划见 [PLAN.md](PLAN.md)，历次实测见 `docs/`。
 - **实现源**：本仓库是调度器唯一实现源；对外短 Skill 放在 `~/Workspace/skills/agent-dispatch/`（不在本仓内改它）。
 - **动态进度与规则**：见 [PROGRESS.md](PROGRESS.md) 与 [AGENTS.md](AGENTS.md)。
 
@@ -25,6 +25,15 @@
 - **默认顺序**：`workbuddy-global → workbuddy → opencode-go → deepseek`。`ds` 默认是付费渠道，**自动切换会停在它之前**，只有 `reply` 明确批准 `authorize_paid:...` 后才调用。
 - **宿主缺选择时先询问**：如果宿主没有用户明确的模型/渠道/组合选择，应先问用户再 dispatch；完全不传 `model`/组合仍兼容旧 API（用默认模型）。
 
+### 思考强度与 B2 审查模型
+
+- `thinking` 默认 `low`（`default_thinking` / `review_thinking` 均默认 `low`）；极简规则：**平时发 `low`，疑难排查/复杂架构/高风险改动发 `high`**。任务级 `thinking` 显式覆盖同时作用于 B1 与 B2；非法档位直接拒绝。
+- B2 独立只读审查默认使用异构模型主备路由：`opencode-go/kimi-k3.1-pro`（主审）→ `workbuddy/minimax-m4`（备选）。按配置顺序逐个检查目录/付费审批/Hub 池状态后尝试；运行期仅渠道类故障自动切下一个（每轮每个候选最多一次），超时/取消/权限拒绝/会话不独立/改写工作树/结论无法解析等非渠道错误不切换。
+- 所有配置的审查候选都不可用或失败时暂停 `review_interrupted`，给出 `retry_review` / `stop_task`（如有付费候选则附审批项）；**严禁静默降级回 B1 开发模型**。
+- 审查阶段独立维护 `review_provider` / `review_model` 与 `final_review_provider` / `final_review_model`，**绝不覆写 B1 的 `current_provider` / `current_model`**；B2 打回 `NEEDS_CHANGES` 后的 B1 返工（含验证返工/继续返工）严格使用 B1 自己的 `development_provider` / `development_model`，不会被 B2 的 `kimi-k3.1-pro` / `minimax-m4` 串味。
+- 任务级参数：`review_model` 可传渠道+模型简写（如 `op-kimi-k3.1-pro`、`opencode-go/kimi-k3.1-pro`）或 `same` 强制与 B1 同款；`review_models` 为有序候选数组（字符串简写或 `[provider, model]`）；显式 `review_models=[]` 或 `review_model="same"` 保持旧的“与 B1 同款锁定模型 + 同款跨渠道切换”逻辑。非法格式直接报错拒绝，不静默忽略。
+- 配置项 `review_models` 默认 `[["opencode-go", "kimi-k3.1-pro"], ["workbuddy", "minimax-m4"]]`，支持 `"op-kimi-k3.1-pro"`、`"opencode-go/kimi-k3.1-pro"`、`["opencode-go", "kimi-k3.1-pro"]`、`"same"`、`[]` 等写法，经 `provider_aliases` 规范化；`final_brief` 准确区分 `development` 与 `review`（含实际渠道/模型与审查切换次数）。
+
 ### 动态族的版本与等价规则
 
 - 从起点渠道的 Pi 可用目录选最高数字版本（`4.10 > 4.2`），严格排除 `fast / preview / beta / rc / sg / highspeed / alpha/mini/lite/nano/vision/thinking` 等变体。
@@ -45,7 +54,10 @@
       {"provider": "deepseek", "model": "deepseek-flash", "expect_version": "4.1", "expect_name": "DeepSeek V4.1 Flash"}
     ]
   },
-  "models_store_path": "/optional/path/to/models-store.json"
+  "models_store_path": "/optional/path/to/models-store.json",
+  "default_thinking": "low",
+  "review_thinking": "low",
+  "review_models": [["opencode-go", "kimi-k3.1-pro"], ["workbuddy", "minimax-m4"]]
 }
 ```
 

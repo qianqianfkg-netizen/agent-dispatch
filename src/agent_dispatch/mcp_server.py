@@ -37,8 +37,15 @@ TOOL_SPEC = {
     "description": (
         "Local agent dispatcher. A calls this once per task. Actions: "
         "dispatch (fields project, user_request, acceptance, task_type?, allowed_scope?, "
-        "executor?, model?, provider?, provider_order?, start_provider?, thinking?); "
-        "thinking optionally overrides the Pi reasoning level (off/minimal/low/medium/high/xhigh/max); "
+        "executor?, model?, provider?, provider_order?, start_provider?, thinking?, "
+        "review_model?, review_models?); "
+        "thinking sets the Pi reasoning level (off/minimal/low/medium/high/xhigh/max), default low "
+        "(极简规则：平时发 low，疑难排查/复杂架构/高风险改动发 high); "
+        "review_model/review_models optionally override B2 independent review models: review_model accepts a "
+        "channel+model shorthand such as `op-kimi-k3.1-pro` or `same` to force the same model as B1; "
+        "review_models is an ordered list of channel+model candidates (string shorthand or [provider, model]). "
+        "Default review routing is opencode-go/kimi-k3.1-pro then workbuddy/minimax-m4; `[]` or `same` keeps "
+        "the legacy same-model review. Invalid review_model/review_models formats are rejected, never ignored. "
         "model accepts exact ids, fixed shortcuts (configured) or dynamic family shortcuts "
         "flash/pro/hy which resolve to the newest stable exact model from the start channel's Pi catalog "
         "and lock that version for the whole task. Composing provider + model is supported: "
@@ -97,7 +104,22 @@ TOOL_SPEC = {
             "provider_order": {"type": "array", "items": {"type": "string"}},
             "start_provider": {"type": "string"},
             "thinking": {"type": "string",
-                         "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]},
+                         "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                         "description": "Pi reasoning level; default low（极简规则：平时发 low，"
+                                        "疑难排查/复杂架构/高风险改动发 high）."},
+            "review_model": {"type": "string",
+                             "description": "Optional single B2 review model override: channel+model shorthand "
+                                            "like `op-kimi-k3.1-pro` or `opencode-go/kimi-k3.1-pro`, or `same` "
+                                            "to force the same model as B1 development."},
+            "review_models": {"type": "array",
+                              "items": {"anyOf": [
+                                  {"type": "string"},
+                                  {"type": "array", "items": {"type": "string"},
+                                   "minItems": 2, "maxItems": 2},
+                              ]},
+                              "description": "Optional ordered B2 review model candidates (default "
+                                             "opencode-go/kimi-k3.1-pro then workbuddy/minimax-m4); "
+                                             "[] forces same-model review as B1."},
         },
         "required": ["action"],
     },

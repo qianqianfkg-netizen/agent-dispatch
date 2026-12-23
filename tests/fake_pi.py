@@ -180,6 +180,8 @@ for line in sys.stdin:
             steps = (scenario.get("p3_reviews_by_provider") or {}).get(provider) or scenario.get("p3_reviews") or []
             counter = f"review:{provider}" if (scenario.get("p3_reviews_by_provider") or {}).get(provider) else "review"
             step = steps[next_index(counter, len(steps))]
+            if step.get("sleep"):
+                time.sleep(float(step["sleep"]))
             behavior = step.get("behavior", "normal")
             if behavior == "exit_no_settle":
                 sys.exit(0)

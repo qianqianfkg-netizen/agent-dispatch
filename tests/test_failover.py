@@ -509,8 +509,10 @@ class FailoverUnitTests(unittest.TestCase):
             self.assertFalse(start_mock.called, "恢复审查不应重放 B1")
             self.assertEqual(len(review_calls), 1)
             self.assertEqual(review["p3_stage"], "reviewing")
-            self.assertEqual(review["current_provider"], "deepseek")
-            self.assertEqual(review["current_model"], "deepseek-flash")
+            self.assertEqual(review["current_provider"], "workbuddy",
+                             "审查阶段不得覆写 B1 current_provider")
+            self.assertEqual(review["current_model"], "deepseek-v4.1-flash")
+            self.assertEqual(review["review_start_candidate"], ["deepseek", "deepseek-flash"])
             self.assertEqual(review["switch_trail"][-1]["phase"], "review")
             self.assertTrue(review["switch_trail"][-1]["to_provider"] == "deepseek")
 
@@ -682,7 +684,7 @@ class FailoverUnitTests(unittest.TestCase):
         try:
             task = {
                 "id": "t-review-stats", "status": "reviewing", "project": str(tmp),
-                "p3_enabled": True, "model": "deepseek-v4.1-flash",
+                "p3_enabled": True, "model": "deepseek-v4.1-flash", "review_models": [],
                 "model_resolution": {"request": "deepseek-v4.1-flash", "status": "resolved",
                                      "canonical": "deepseek-v4.1-flash", "version": "4.1"},
                 "provider_plan": [["workbuddy", "deepseek-v4.1-flash"],
@@ -721,6 +723,147 @@ class FailoverUnitTests(unittest.TestCase):
             sched._watch_stop.set()
             shutil.rmtree(tmp, ignore_errors=True)
 
+
+    def test_review_model_defaults_parsing_and_rejection(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ad-fo-defaults-"))
+        try:
+            cfg = SchedulerConfig(state_dir=tmp / "state")
+            self.assertEqual(cfg.default_thinking, "low")
+            self.assertEqual(cfg.review_thinking, "low")
+            self.assertEqual(cfg.review_models, [["opencode-go", "kimi-k3.1-pro"],
+                                                 ["workbuddy", "minimax-m4"]])
+            self.assertEqual(fo.DEFAULT_REVIEW_MODELS, [["opencode-go", "kimi-k3.1-pro"],
+                                                        ["workbuddy", "minimax-m4"]])
+            self.assertEqual(fo.normalize_review_model("op-kimi-k3.1-pro"),
+                             [["opencode-go", "kimi-k3.1-pro"]])
+            self.assertEqual(fo.normalize_review_model("opencode-go/kimi-k3.1-pro"),
+                             [["opencode-go", "kimi-k3.1-pro"]])
+            self.assertEqual(fo.normalize_review_model("same"), [])
+            self.assertEqual(fo.normalize_review_models([["opencode-go", "kimi-k3.1-pro"],
+                                                         ["workbuddy", "minimax-m4"]]),
+                             [["opencode-go", "kimi-k3.1-pro"], ["workbuddy", "minimax-m4"]])
+            self.assertEqual(fo.normalize_review_models(["opencode-go", "kimi-k3.1-pro"]),
+                             [["opencode-go", "kimi-k3.1-pro"]])
+            self.assertEqual(fo.normalize_review_models(["op-kimi-k3.1-pro", "wb-minimax-m4"]),
+                             [["opencode-go", "kimi-k3.1-pro"], ["workbuddy", "minimax-m4"]])
+            self.assertEqual(fo.normalize_review_models([]), [])
+            self.assertEqual(fo.normalize_review_models("same"), [])
+            for bad in ("", "kimi-k3.1-pro", "opencode-go", "opencode-go/", "wb-", ["wb"], 123, {"a": 1}):
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    fo.normalize_review_models(bad)
+            for bad in ("", "kimi-k3.1-pro", "opencode-go", "op-kimi-k3.1-pro,wb-minimax-m4", 123):
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    fo.normalize_review_model(bad)
+
+            def load_with(value):
+                path = tmp / "cfg.json"
+                path.write_text(json.dumps({"review_models": value}), encoding="utf-8")
+                return SchedulerConfig.load(tmp / "state", str(path)).review_models
+
+            self.assertEqual(load_with("op-kimi-k3.1-pro"), [["opencode-go", "kimi-k3.1-pro"]])
+            self.assertEqual(load_with("opencode-go/kimi-k3.1-pro"), [["opencode-go", "kimi-k3.1-pro"]])
+            self.assertEqual(load_with(["opencode-go", "kimi-k3.1-pro"]), [["opencode-go", "kimi-k3.1-pro"]])
+            self.assertEqual(load_with([["workbuddy", "minimax-m4"]]), [["workbuddy", "minimax-m4"]])
+            self.assertEqual(load_with("same"), [])
+            self.assertEqual(load_with([]), [])
+            bad_cfg = tmp / "bad.json"
+            bad_cfg.write_text(json.dumps({"review_models": "kimi-k3.1-pro"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                SchedulerConfig.load(tmp / "state", str(bad_cfg))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ordered_review_non_channel_timeout_does_not_switch(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ad-fo-review-timeout-"))
+        cfg = SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs"))
+        sched = P3Scheduler(cfg)
+        try:
+            task = {
+                "id": "t-order-timeout", "status": "reviewing", "project": str(tmp),
+                "p3_enabled": True, "model": "deepseek-v4.1-flash",
+                "review_models": [["opencode-go", "kimi-k3.1-pro"], ["workbuddy", "minimax-m4"]],
+                "current_provider": "workbuddy-global", "current_model": "deepseek-v4.1-flash",
+                "switch_trail": [], "created_at": time.time(), "updated_at": time.time(),
+            }
+            sched._init_stats(task)
+            timeout_review = {
+                "session_id": "rv-t", "final_text": "", "error": "独立审查连续 120s 无任何事件，判为卡死已中止",
+                "timeout_reason": "idle", "settled": False, "aborted": False,
+                "actual_provider": "opencode-go", "actual_model": "kimi-k3.1-pro",
+                "duration_sec": 1.0, "usage_samples": [],
+            }
+            calls: list[tuple[str, str]] = []
+            def fake_run(project, provider, model, prompt, forbidden, task=None):
+                calls.append((provider, model))
+                return timeout_review
+            with mock.patch.object(sched, "_catalog_all",
+                                   return_value={("opencode-go", "kimi-k3.1-pro"),
+                                                 ("workbuddy", "minimax-m4")}), \
+                    mock.patch.object(sched, "_call_blocking", side_effect=lambda task_, fn: fn()), \
+                    mock.patch.object(sched, "_run_review_pi", side_effect=fake_run):
+                reviewed = sched._run_review_with_failover(
+                    task, tmp, "review prompt", set(), "opencode-go", "kimi-k3.1-pro",
+                    review_models=task["review_models"])
+            self.assertFalse(reviewed["exhausted"])
+            self.assertEqual(calls, [("opencode-go", "kimi-k3.1-pro")],
+                             "审查超时属非渠道错误，不得切换备选模型")
+            self.assertEqual(task["current_provider"], "workbuddy-global")
+            self.assertEqual(task["current_model"], "deepseek-v4.1-flash")
+            self.assertEqual([t for t in task["switch_trail"] if t.get("phase") == "review"], [])
+        finally:
+            sched._watch_stop.set()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ordered_review_switches_on_channel_failure_and_records_switch_fields(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ad-fo-review-order-"))
+        cfg = SchedulerConfig(state_dir=tmp / "state", hub_query_script=str(tmp / "no-such-hub.mjs"))
+        sched = P3Scheduler(cfg)
+        try:
+            task = {
+                "id": "t-order-switch", "status": "reviewing", "project": str(tmp),
+                "p3_enabled": True, "model": "deepseek-v4.1-flash",
+                "review_models": [["opencode-go", "kimi-k3.1-pro"], ["workbuddy", "minimax-m4"]],
+                "current_provider": "deepseek", "current_model": "deepseek-v4.1-flash",
+                "switch_trail": [], "created_at": time.time(), "updated_at": time.time(),
+            }
+            sched._init_stats(task)
+            failed = {
+                "session_id": "rv-1", "final_text": "", "error": "429 rate limit",
+                "settled": True, "aborted": False, "actual_provider": "opencode-go",
+                "actual_model": "kimi-k3.1-pro", "duration_sec": 1.0,
+                "usage_samples": [{"inputTokens": 1, "outputTokens": 2, "totalTokens": 3}],
+            }
+            passed = {
+                "session_id": "rv-2", "final_text": "REVIEW_VERDICT: PASS", "error": None,
+                "settled": True, "aborted": False, "actual_provider": "workbuddy",
+                "actual_model": "minimax-m4", "duration_sec": 2.0,
+                "usage_samples": [{"inputTokens": 4, "outputTokens": 5, "totalTokens": 9}],
+            }
+            with mock.patch.object(sched, "_catalog_all",
+                                   return_value={("opencode-go", "kimi-k3.1-pro"),
+                                                 ("workbuddy", "minimax-m4")}), \
+                    mock.patch.object(sched, "_call_blocking", side_effect=lambda task_, fn: fn()), \
+                    mock.patch.object(sched, "_run_review_pi", side_effect=[failed, passed]):
+                reviewed = sched._run_review_with_failover(
+                    task, tmp, "review prompt", set(), "opencode-go", "kimi-k3.1-pro",
+                    review_models=task["review_models"])
+            self.assertEqual((reviewed["provider"], reviewed["model"]), ("workbuddy", "minimax-m4"))
+            self.assertFalse(reviewed["exhausted"])
+            review_trail = [t for t in task["switch_trail"] if t.get("phase") == "review"]
+            self.assertEqual(len(review_trail), 1)
+            self.assertEqual(review_trail[0]["from_provider"], "opencode-go")
+            self.assertEqual(review_trail[0]["from_model"], "kimi-k3.1-pro")
+            self.assertEqual(review_trail[0]["to_provider"], "workbuddy")
+            self.assertEqual(review_trail[0]["to_model"], "minimax-m4")
+            self.assertEqual(review_trail[0]["reason"], "channel_unavailable")
+            self.assertEqual(task["current_provider"], "deepseek",
+                             "审查切换绝不能覆写 B1 current_provider")
+            self.assertEqual(task["current_model"], "deepseek-v4.1-flash")
+            self.assertEqual(task["stats"]["roles"]["B2"]["duration_sec"], 3.0)
+            self.assertEqual(task["stats"]["roles"]["B2"]["tokens"]["total"], 12)
+        finally:
+            sched._watch_stop.set()
+            shutil.rmtree(tmp, ignore_errors=True)
 
 class FailoverIntegrationTests(P2TestBase):
     def setUp(self) -> None:
@@ -1201,6 +1344,300 @@ class FailoverIntegrationTests(P2TestBase):
             self.assertEqual(brief["development"]["provider"], "workbuddy")
             self.assertEqual(brief["review"]["provider"], "deepseek")
             self.assertTrue(any(t.get("phase") == "review" for t in snap["switch_trail"]))
+        finally:
+            client.close()
+
+    def _add_review_catalog(self) -> None:
+        catalog = json.loads(self.fake_catalog.read_text(encoding="utf-8"))
+        catalog["kimi-k3.1-pro"] = [
+            ["opencode-go", "kimi-k3.1-pro"],
+            ["workbuddy", "minimax-m4"],
+        ]
+        self.fake_catalog.write_text(json.dumps(catalog), encoding="utf-8")
+
+    def _seed_app_fix(self, content: str = "def add(a, b):\n    return a - b\n") -> None:
+        (self.project / "src").mkdir(exist_ok=True)
+        (self.project / "src" / "app.py").write_text(content, encoding="utf-8")
+
+    def test_default_heterogeneous_review_primary_pass_and_brief(self) -> None:
+        self._add_review_catalog()
+        self.update_cfg(review_models=[["opencode-go", "kimi-k3.1-pro"],
+                                       ["workbuddy", "minimax-m4"]])
+        self._seed_app_fix()
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy": {"behavior": "success", "final_text": "B1_DONE"}},
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews_by_provider": {
+                "opencode-go": [{"text": "REVIEW_VERDICT: PASS"}],
+                "workbuddy": [{"behavior": "error", "error_message": "SHOULD_NOT_USE_BACKUP"}],
+            },
+            "p3_reviews": [{"behavior": "error", "error_message": "SHOULD_NOT_FALLBACK"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "默认异构主审通过", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "model": "wb-flash", "verify_command": "true",
+            })
+            snap = self.wait_terminal(client, snap["task_id"], timeout=25)
+            self.assertEqual(snap["status"], "completed", snap)
+            starts = self.fake_starts()
+            b1_starts = [s for s in starts if "--tools" not in s["argv"]]
+            review_starts = [s for s in starts if "--tools" in s["argv"]]
+            self.assertEqual(b1_starts[0]["provider"], "workbuddy")
+            self.assertEqual(b1_starts[0]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(len(review_starts), 1)
+            self.assertEqual(review_starts[0]["provider"], "opencode-go")
+            self.assertEqual(review_starts[0]["model"], "kimi-k3.1-pro")
+            self.assertIsNone(review_starts[0]["session"], "B2 仍是全新独立只读会话")
+            self.assertEqual(review_starts[0]["argv"][review_starts[0]["argv"].index("--thinking") + 1], "low")
+            self.assertEqual(b1_starts[0]["argv"][b1_starts[0]["argv"].index("--thinking") + 1], "low")
+            self.assertEqual(snap["current_provider"], "workbuddy",
+                             "B2 审查不得覆写 B1 current_provider")
+            self.assertEqual(snap["current_model"], "deepseek-v4.1-flash")
+            brief = snap["final_brief"]
+            self.assertEqual(brief["development"]["provider"], "workbuddy")
+            self.assertEqual(brief["development"]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(brief["review"]["provider"], "opencode-go")
+            self.assertEqual(brief["review"]["model"], "kimi-k3.1-pro")
+            self.assertEqual(brief["review"]["switch_count"], 0)
+        finally:
+            client.close()
+
+    def test_review_primary_channel_failure_switches_to_backup_with_hub_check(self) -> None:
+        self._add_review_catalog()
+        self.update_cfg(review_models=[["opencode-go", "kimi-k3.1-pro"],
+                                       ["workbuddy", "minimax-m4"]],
+                        hub_query_script=str(Path(__file__).resolve().parent / "fake_hub_query.py"))
+        self._seed_app_fix()
+        self.seed_hub("both_available")
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "success", "final_text": "B1_DONE"}},
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews_by_provider": {
+                "opencode-go": [{"behavior": "error", "error_message": "429 rate limit"}],
+                "workbuddy": [{"text": "REVIEW_VERDICT: PASS"}],
+            },
+            "p3_reviews": [{"behavior": "error", "error_message": "SHOULD_NOT_FALLBACK"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "主审故障切备选", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "provider": "wbg", "model": "flash",
+                "verify_command": "true",
+            })
+            snap = self.wait_terminal(client, snap["task_id"], timeout=25)
+            self.assertEqual(snap["status"], "completed", snap)
+            starts = self.fake_starts()
+            b1_starts = [s for s in starts if "--tools" not in s["argv"]]
+            review_starts = [s for s in starts if "--tools" in s["argv"]]
+            self.assertEqual(b1_starts[0]["provider"], "workbuddy-global")
+            self.assertEqual([(s["provider"], s["model"]) for s in review_starts],
+                             [("opencode-go", "kimi-k3.1-pro"), ("workbuddy", "minimax-m4")])
+            review_trail = [t for t in snap["switch_trail"] if t.get("phase") == "review"]
+            self.assertEqual(len(review_trail), 1)
+            entry = review_trail[0]
+            self.assertEqual(entry["from_provider"], "opencode-go")
+            self.assertEqual(entry["from_model"], "kimi-k3.1-pro")
+            self.assertEqual(entry["to_provider"], "workbuddy")
+            self.assertEqual(entry["to_model"], "minimax-m4")
+            self.assertEqual(entry["reason"], "channel_unavailable")
+            self.assertEqual(snap["current_provider"], "workbuddy-global")
+            self.assertEqual(snap["current_model"], "deepseek-v4.1-flash")
+            brief = snap["final_brief"]
+            self.assertEqual(brief["development"]["provider"], "workbuddy-global")
+            self.assertEqual(brief["development"]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(brief["review"]["provider"], "workbuddy")
+            self.assertEqual(brief["review"]["model"], "minimax-m4")
+            self.assertEqual(brief["review"]["switch_count"], 1)
+        finally:
+            client.close()
+
+    def test_review_non_channel_timeout_does_not_switch_to_backup(self) -> None:
+        self._add_review_catalog()
+        self.update_cfg(review_models=[["opencode-go", "kimi-k3.1-pro"],
+                                       ["workbuddy", "minimax-m4"]],
+                        review_idle_timeout_sec=0.3, review_total_timeout_sec=5)
+        self._seed_app_fix()
+        self.set_scenario({
+            "providers": {"workbuddy": {"behavior": "success", "final_text": "B1_DONE"}},
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews_by_provider": {
+                "opencode-go": [{"sleep": 0.9, "text": "REVIEW_VERDICT: PASS"}],
+                "workbuddy": [{"text": "REVIEW_VERDICT: PASS"}],
+            },
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "审查超时不切换", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "model": "wb-flash", "verify_command": "true",
+            })
+            snap = self.wait_terminal(client, snap["task_id"], timeout=25)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "review_interrupted")
+            review_starts = [s for s in self.fake_starts() if "--tools" in s["argv"]]
+            self.assertEqual([(s["provider"], s["model"]) for s in review_starts],
+                             [("opencode-go", "kimi-k3.1-pro")],
+                             "审查超时属非渠道错误，不得切换备选模型")
+        finally:
+            client.close()
+
+    def test_all_review_candidates_unavailable_or_failed_pauses_without_b1_fallback(self) -> None:
+        self._add_review_catalog()
+        self.update_cfg(review_models=[["opencode-go", "kimi-k3.1-pro"],
+                                       ["workbuddy", "minimax-m4"]])
+        self._seed_app_fix()
+        self.set_scenario({
+            "providers": {"workbuddy-global": {"behavior": "success", "final_text": "B1_DONE"}},
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews_by_provider": {
+                "opencode-go": [{"behavior": "error", "error_message": "429 rate limit"}],
+                "workbuddy": [{"behavior": "error", "error_message": "503 service unavailable"}],
+            },
+            "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "主备全不可用", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "provider": "wbg", "model": "flash",
+                "verify_command": "true",
+            })
+            snap = self.wait_terminal(client, snap["task_id"], timeout=25)
+            self.assertEqual(snap["status"], "blocked_needs_decision", snap)
+            self.assertEqual(snap["decision"]["reason"], "review_interrupted")
+            ids = {opt.get("id") for opt in snap["decision"]["options"]}
+            self.assertIn("retry_review", ids)
+            self.assertIn("stop_task", ids)
+            starts = self.fake_starts()
+            b1_starts = [s for s in starts if "--tools" not in s["argv"]]
+            review_starts = [s for s in starts if "--tools" in s["argv"]]
+            self.assertEqual(len(b1_starts), 1, "不得静默回退 B1 开发模型重跑")
+            self.assertEqual([(s["provider"], s["model"]) for s in review_starts],
+                             [("opencode-go", "kimi-k3.1-pro"), ("workbuddy", "minimax-m4")],
+                             "严禁静默降级回 B1 开发模型")
+            self.assertEqual(snap["current_provider"], "workbuddy-global")
+            self.assertEqual(snap["current_model"], "deepseek-v4.1-flash")
+        finally:
+            client.close()
+
+    def test_review_bounce_rework_keeps_b1_development_channel_and_model(self) -> None:
+        self._add_review_catalog()
+        self.update_cfg(review_models=[["opencode-go", "kimi-k3.1-pro"],
+                                       ["workbuddy", "minimax-m4"]])
+        self._seed_app_fix()
+        self.set_scenario({
+            "providers": {"workbuddy": {"behavior": "success", "final_text": "B1_DONE"}},
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+                {"write_files": {"src/edge.py": "def add_edge():\n    return True\n"},
+                 "final_text": "返工完成"},
+            ],
+            "p3_reviews_by_provider": {
+                "opencode-go": [
+                    {"text": "REVIEW_VERDICT: NEEDS_CHANGES\nISSUE-1: 缺少边界处理"},
+                    {"text": "REVIEW_VERDICT: PASS"},
+                ],
+                "workbuddy": [{"behavior": "error", "error_message": "SHOULD_NOT_USE_BACKUP"}],
+            },
+            "p3_reviews": [{"behavior": "error", "error_message": "SHOULD_NOT_FALLBACK"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "B2 打回后 B1 不串味", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "model": "wb-flash", "verify_command": "true",
+            })
+            snap = self.wait_terminal(client, snap["task_id"], timeout=30)
+            self.assertEqual(snap["status"], "completed", snap)
+            starts = self.fake_starts()
+            b1_starts = [s for s in starts if "--tools" not in s["argv"]]
+            review_starts = [s for s in starts if "--tools" in s["argv"]]
+            self.assertEqual(len(b1_starts), 2)
+            self.assertTrue(all(s["provider"] == "workbuddy" for s in b1_starts),
+                            "B1 返工必须沿用原开发渠道")
+            self.assertTrue(all(s["model"] == "deepseek-v4.1-flash" for s in b1_starts),
+                            "B1 返工绝不能使用 B2 的 kimi/minimax 模型")
+            self.assertEqual(b1_starts[1]["session"], snap["session_id"])
+            self.assertEqual([(s["provider"], s["model"]) for s in review_starts],
+                             [("opencode-go", "kimi-k3.1-pro"), ("opencode-go", "kimi-k3.1-pro")])
+            self.assertEqual(snap["rework_history"][0]["provider"], "workbuddy")
+            self.assertEqual(snap["rework_history"][0]["model"], "deepseek-v4.1-flash")
+            brief = snap["final_brief"]
+            self.assertEqual(brief["development"]["provider"], "workbuddy")
+            self.assertEqual(brief["development"]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(brief["review"]["provider"], "opencode-go")
+            self.assertEqual(brief["review"]["model"], "kimi-k3.1-pro")
+        finally:
+            client.close()
+
+    def test_review_model_same_override_and_invalid_review_params_rejected(self) -> None:
+        self._add_review_catalog()
+        self.update_cfg(review_models=[["opencode-go", "kimi-k3.1-pro"],
+                                       ["workbuddy", "minimax-m4"]])
+        self._seed_app_fix()
+        self.set_scenario({
+            "providers": {"workbuddy": {"behavior": "success", "final_text": "B1_DONE"}},
+            "p3_b1_steps": [
+                {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed\n"},
+                 "final_text": "修复完成"},
+            ],
+            "p3_reviews_by_provider": {
+                "workbuddy": [{"text": "REVIEW_VERDICT: PASS"}],
+                "opencode-go": [{"behavior": "error", "error_message": "SHOULD_NOT_USE_HETERO"}],
+            },
+            "p3_reviews": [{"behavior": "error", "error_message": "SHOULD_NOT_USE_HETERO"}],
+        })
+        client = McpClient(self.env, self.state_dir, self.config_path)
+        try:
+            snap = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "review_model same 强制同款", "acceptance": ["src/app.py 返回 a+b"],
+                "task_type": "general", "model": "wb-flash", "verify_command": "true",
+                "review_model": "same",
+            })
+            snap = self.wait_terminal(client, snap["task_id"], timeout=25)
+            self.assertEqual(snap["status"], "completed", snap)
+            review_starts = [s for s in self.fake_starts() if "--tools" in s["argv"]]
+            self.assertEqual([(s["provider"], s["model"]) for s in review_starts],
+                             [("workbuddy", "deepseek-v4.1-flash")],
+                             "review_model=same 应与 B1 同款")
+            bad = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "非法 review_model", "acceptance": ["完成"],
+                "model": "deepseek-v4.1-flash", "review_model": "kimi-k3.1-pro",
+            })
+            self.assertEqual(bad["status"], "failed", bad)
+            self.assertTrue("审查模型" in bad["error"] or "review_model" in bad["error"], bad)
+            bad2 = client.call({
+                "action": "dispatch", "project": str(self.project),
+                "user_request": "非法 review_models", "acceptance": ["完成"],
+                "model": "deepseek-v4.1-flash", "review_models": ["opencode-go"],
+            })
+            self.assertEqual(bad2["status"], "failed", bad2)
+            self.assertTrue("审查模型" in bad2["error"] or "review_models" in bad2["error"], bad2)
         finally:
             client.close()
 

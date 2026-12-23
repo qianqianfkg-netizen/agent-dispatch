@@ -1493,34 +1493,39 @@ class P3SchedulerTests(P2TestBase):
             b2 = [x for x in starts if "--tools" in x["argv"]][0]
             for item in (b1, b2):
                 self.assertIn("--thinking", item["argv"])
-                self.assertEqual(item["argv"][item["argv"].index("--thinking") + 1], "medium")
+                self.assertEqual(item["argv"][item["argv"].index("--thinking") + 1], "low",
+                                 "默认 thinking 应为 low")
             # B1 提示语包含合并读取引导
             prompt = self.fake_prompts()[0]["message"]
             self.assertIn("read/grep/find", prompt)
             self.assertIn("减少零碎 bash", prompt)
 
-            # dispatch thinking 覆盖作用于本任务 B1 与独立审查，不改模型
-            self.set_scenario({
-                "p3_b1_steps": [
-                    {"write_files": {"src/app.py": "def add(a, b):\n    return a + b  # fixed2\n"},
-                     "final_text": "修复完成2"},
-                ],
-                "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
-            })
-            snap = client.call({
-                "action": "dispatch", "project": str(self.project),
-                "user_request": "thinking 覆盖", "acceptance": ["src/app.py 返回 a+b"],
-                "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
-                "thinking": "low",
-            })
-            snap = self.wait_until(client, snap["task_id"], timeout=20)
-            self.assertEqual(snap["status"], "completed", snap)
-            new_starts = [x for x in self.fake_starts()[len(starts):] if "--tools" not in x["argv"]]
-            self.assertEqual(new_starts[0]["argv"][new_starts[0]["argv"].index("--thinking") + 1], "low")
-            self.assertEqual(new_starts[0]["model"], "deepseek-v4.1-flash")
-            review_new = [x for x in self.fake_starts()[len(starts):] if "--tools" in x["argv"]]
-            self.assertEqual(review_new[0]["argv"][review_new[0]["argv"].index("--thinking") + 1], "low",
-                             "任务级 thinking 显式覆盖同时作用于 B1 与独立审查")
+            # dispatch thinking 显式覆盖（high / medium）作用于本任务 B1 与独立审查，不改模型
+            seen = len(self.fake_starts())
+            for idx, level in enumerate(("high", "medium")):
+                self.set_scenario({
+                    "p3_b1_steps": [
+                        {"write_files": {"src/app.py": f"def add(a, b):\n    return a + b  # fixed-{level}\n"},
+                         "final_text": f"修复完成-{level}"},
+                    ],
+                    "p3_reviews": [{"text": "REVIEW_VERDICT: PASS"}],
+                })
+                snap = client.call({
+                    "action": "dispatch", "project": str(self.project),
+                    "user_request": f"thinking 覆盖 {level}", "acceptance": ["src/app.py 返回 a+b"],
+                    "task_type": "general", "model": "deepseek-v4.1-flash", "verify_command": "true",
+                    "thinking": level,
+                })
+                snap = self.wait_until(client, snap["task_id"], timeout=20)
+                self.assertEqual(snap["status"], "completed", snap)
+                all_new = self.fake_starts()[seen:]
+                seen += len(all_new)
+                new_starts = [x for x in all_new if "--tools" not in x["argv"]]
+                self.assertEqual(new_starts[0]["argv"][new_starts[0]["argv"].index("--thinking") + 1], level)
+                self.assertEqual(new_starts[0]["model"], "deepseek-v4.1-flash")
+                review_new = [x for x in all_new if "--tools" in x["argv"]]
+                self.assertEqual(review_new[0]["argv"][review_new[0]["argv"].index("--thinking") + 1], level,
+                                 "任务级 thinking 显式覆盖同时作用于 B1 与独立审查")
 
             # 非法 thinking 不静默纠正，直接拒绝
             bad = client.call({
